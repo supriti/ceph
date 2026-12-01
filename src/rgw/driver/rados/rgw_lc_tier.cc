@@ -15,6 +15,8 @@
 #include "include/random.h"
 #include "rgw_lc.h"
 #include "rgw_lc_tier.h"
+#include "rgw_crypt.h"
+#include "rgw_op.h"
 #include "rgw_string.h"
 #include "rgw_zone.h"
 #include "rgw_common.h"
@@ -548,8 +550,10 @@ class RGWLCStreamRead
   int retcode{0};
 
   optional_yield y;
+  bool decrypt{false};
 
   public:
+  void set_decrypt(bool d) { decrypt = d; }
   RGWLCStreamRead(CephContext *_cct, const DoutPrefixProvider *_dpp,
       rgw::sal::Object *_obj, const real_time &_mtime,
       optional_yield _y) :
@@ -706,9 +710,68 @@ int RGWLCStreamRead::init_rest_obj() {
   return 0;
 }
 
+namespace {
+/* lets a plain data callback end a filter chain */
+struct LCStreamReadSink : public RGWGetObj_Filter {
+  RGWGetDataCB *cb;
+  explicit LCStreamReadSink(RGWGetDataCB *_cb) : cb(_cb) {}
+  int handle_data(bufferlist& bl, off_t bl_ofs, off_t bl_len) override {
+    return cb->handle_data(bl, bl_ofs, bl_len);
+  }
+};
+} // anonymous namespace
+
 int RGWLCStreamRead::read(off_t ofs, off_t end, RGWGetDataCB *out_cb) {
-  int ret = read_op->iterate(dpp, ofs, end, out_cb, y);
-  return ret;
+  if (!decrypt) {
+    return read_op->iterate(dpp, ofs, end, out_cb, y);
+  }
+
+  /* Decrypt on the way out, with the same filter a GET uses. The key comes
+   * from the object's own attrs, not from a request, so SSE-C cannot work
+   * here. */
+  std::unique_ptr<BlockCrypt> crypt;
+  int ret = rgw_prepare_decrypt_object(dpp, cct, attrs,
+                                       obj->get_bucket()->get_bucket_id(),
+                                       obj->get_name(), y, &crypt);
+  if (ret < 0) {
+    return ret;
+  }
+  if (!crypt) {
+    return read_op->iterate(dpp, ofs, end, out_cb, y);
+  }
+  if (crypt->get_block_size() != crypt->get_encrypted_block_size()) {
+    /* a mode where stored and plain sizes differ; not handled here */
+    return -ENOTSUP;
+  }
+
+  std::vector<uint64_t> parts_len;
+  if (auto i = attrs.find(RGW_ATTR_CRYPT_PARTS); i != attrs.end()) {
+    try {
+      auto p = i->second.cbegin();
+      using ceph::decode;
+      decode(parts_len, p);
+    } catch (const buffer::error&) {
+      return -EIO;
+    }
+  } else if (auto m = attrs.find(RGW_ATTR_MANIFEST); m != attrs.end()) {
+    ret = RGWGetObj_BlockDecrypt::read_manifest_parts(dpp, m->second, parts_len);
+    if (ret < 0) {
+      return ret;
+    }
+  }
+
+  LCStreamReadSink sink(out_cb);
+  RGWGetObj_BlockDecrypt filter(dpp, cct, &sink, std::move(crypt),
+                                std::move(parts_len), y);
+  ret = filter.fixup_range(ofs, end);
+  if (ret < 0) {
+    return ret;
+  }
+  ret = read_op->iterate(dpp, ofs, end, &filter, y);
+  if (ret < 0) {
+    return ret;
+  }
+  return filter.flush();
 }
 
 int RGWLCCloudStreamPut::init() {
@@ -1005,6 +1068,7 @@ static int cloud_tier_plain_transfer(RGWLCCloudTierCtx& tier_ctx) {
   std::shared_ptr<RGWLCStreamRead> readf;
   readf.reset(new RGWLCStreamRead(tier_ctx.cct, tier_ctx.dpp,
         tier_ctx.obj, tier_ctx.o.meta.mtime, tier_ctx.y));
+  readf->set_decrypt(tier_ctx.decrypt);
 
   std::shared_ptr<RGWLCCloudStreamPut> writef;
   writef.reset(new RGWLCCloudStreamPut(tier_ctx.dpp, obj_properties, tier_ctx.conn,
@@ -1047,6 +1111,7 @@ static int cloud_tier_send_multipart_part(RGWLCCloudTierCtx& tier_ctx,
     auto wf = std::make_shared<RGWLCCloudStreamPut>(tier_ctx.dpp,
           obj_properties, tier_ctx.conn, dest_obj, tier_ctx.y);
     rf->set_multipart(part_info.size, part_info.ofs, end);
+    rf->set_decrypt(tier_ctx.decrypt);
     wf->set_multipart(upload_id, part_info.part_num, part_info.size);
     int r = cloud_tier_transfer_object(tier_ctx.dpp, rf.get(), wf.get());
     if (r == 0) writef = wf;

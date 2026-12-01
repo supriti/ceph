@@ -44,6 +44,10 @@ struct RGWLCCloudTierCtx {
   bool target_by_bucket{false};
   bool retain_current_version{false};
 
+  /* Cloud replication (a cloud-s3-replication tier): the object is copied and
+   * stays in the zone. */
+  /* read through the decrypt step, so the copy is readable at the endpoint */
+  bool decrypt{false};
   optional_yield y;
 
   RGWLCCloudTierCtx(CephContext* _cct, const DoutPrefixProvider *_dpp,
