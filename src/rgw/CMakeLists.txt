@@ -229,6 +229,7 @@ list(APPEND librgw_rados_srcs
   driver/rados/rgw_gc.cc
   driver/rados/rgw_gc_log.cc
   driver/rados/rgw_lc_tier.cc
+  driver/rados/rgw_cloud_replication_queue.cc
   driver/rados/rgw_log_backing.cc
   driver/rados/rgw_metadata.cc
   driver/rados/rgw_notify.cc

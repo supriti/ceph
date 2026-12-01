@@ -742,6 +742,35 @@ options:
   default: 300
   services:
   - rgw
+- name: rgw_cloud_replication_queue
+  type: bool
+  level: advanced
+  desc: Queue new writes for cloud replication
+  long_desc: When on, a write to a bucket with a cloud replication rule adds an
+    entry to a queue and a worker copies the object within seconds. When off,
+    only the lifecycle pass copies. The pass also picks up whatever the queue
+    missed.
+  default: true
+  services:
+  - rgw
+  see_also:
+  - rgw_cloud_replication_queue_workers
+- name: rgw_cloud_replication_queue_workers
+  type: uint
+  level: advanced
+  desc: Object copies in flight in the cloud replication queue worker
+  default: 8
+  min: 1
+  services:
+  - rgw
+- name: rgw_cloud_replication_queue_interval_ms
+  type: uint
+  level: advanced
+  desc: Wait of the cloud replication queue worker when its queues are empty
+  default: 1000
+  min: 10
+  services:
+  - rgw
 - name: rgw_cloud_replication_inject_mark_delay_ms
   type: uint
   level: dev

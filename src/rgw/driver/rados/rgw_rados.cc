@@ -44,6 +44,7 @@
 #include "rgw_lc_tier.h"
 #include "rgw_restore.h"
 #include "rgw_cloud_replication.h"
+#include "rgw_cloud_replication_queue.h"
 
 #include "cls/rgw/cls_rgw_ops.h"
 #include "cls/rgw/cls_rgw_client.h"
@@ -1195,6 +1196,11 @@ void RGWRados::finalize()
   delete lc;
   lc = NULL; 
 
+  /* The queue of cloud replication. After lifecycle, which can still write
+   * objects and so add to the queue; before the services go, which the
+   * queue's worker uses. */
+  rgw::cloud_replication::queue::shutdown();
+
   delete gc;
   gc = NULL;
 
@@ -1509,6 +1515,11 @@ int RGWRados::init_complete(const DoutPrefixProvider *dpp, optional_yield y, rgw
 
   if (use_lc_thread)
     lc->start_processor();
+
+  /* the queue of cloud replication. every RGW adds to it; the ones that run
+   * lifecycle take from it, like they run the passes */
+  rgw::cloud_replication::queue::init(dpp, cct, this->driver,
+      use_lc_thread && cct->_conf.get_val<bool>("rgw_cloud_replication_queue"));
 
   if (use_restore_thread)
     restore->start_processor();
@@ -3809,6 +3820,15 @@ int RGWRados::Object::Write::write_meta(uint64_t size, uint64_t accounted_size,
   }
   if (!assume_noent) {
     r = _do_write_meta(size, accounted_size, attrs, assume_noent, (void *)&index_op, rctx, trace, log_op);
+  }
+  /* Every write of an object's head ends here: PUT, the completion of a
+   * multipart upload, copy. If the bucket is copied to a cloud-s3-replication tier,
+   * tell the worker to look at this key now. Parts of a multipart upload
+   * live in another namespace and are left alone. */
+  if (r == 0 && (bucket_info.flags & BUCKET_CLOUD_REPLICATION) &&
+      meta.category == RGWObjCategory::Main) {
+    rgw::cloud_replication::queue::enqueue(rctx.dpp, bucket_info,
+                                           target->get_obj().key);
   }
   return r;
 }
