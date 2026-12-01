@@ -16,12 +16,16 @@ namespace rgw::zone_features {
 inline constexpr std::string_view resharding = "resharding";
 inline constexpr std::string_view compress_encrypted = "compress-encrypted";
 inline constexpr std::string_view notification_v2 = "notification_v2";
+// bucket replication to an external S3 through a cloud-s3-replication tier. an RGW
+// that does not know that tier type must never see one in use
+inline constexpr std::string_view cloud_replication = "cloud-replication";
 
 // static list of features supported by this release
 inline constexpr std::initializer_list<std::string_view> supported = {
     resharding,
     compress_encrypted,
     notification_v2,
+    cloud_replication,
 };
 
 inline constexpr bool supports(std::string_view feature) {
