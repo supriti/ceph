@@ -1092,6 +1092,9 @@ enum RGWBucketFlags {
   BUCKET_OBJ_LOCK_ENABLED = 0X20,
   BUCKET_DELETED = 0X40,
   BUCKET_VECTOR = 0X80,
+  /* the bucket has a rule that copies its objects to a cloud-s3-replication tier.
+   * lets the write path tell without reading the bucket's attrs */
+  BUCKET_CLOUD_REPLICATION = 0X100,
 };
 
 class RGWSI_Zone;

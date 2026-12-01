@@ -373,6 +373,14 @@ target_include_directories(unittest_rgw_lc
 target_link_libraries(unittest_rgw_lc
   rgw_common ${rgw_libs} ${EXPAT_LIBRARIES})
 
+# unittest_rgw_cloud_replication
+add_executable(unittest_rgw_cloud_replication test_rgw_cloud_replication.cc)
+add_ceph_unittest(unittest_rgw_cloud_replication)
+target_include_directories(unittest_rgw_cloud_replication
+  SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/src/rgw")
+target_link_libraries(unittest_rgw_cloud_replication
+  rgw_common ${rgw_libs} ${EXPAT_LIBRARIES})
+
 # unittest_rgw_cksum
 add_executable(unittest_rgw_cksum test_rgw_cksum.cc)
 add_ceph_unittest(unittest_rgw_cksum)

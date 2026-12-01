@@ -608,6 +608,63 @@ options:
   services:
   - rgw
   with_legacy: true
+- name: rgw_cloud_replication_max_concurrent
+  type: uint
+  level: advanced
+  desc: Object copies in flight for one bucket in a cloud replication pass
+  long_desc: A lifecycle thread that copies a bucket to its cloud-s3-replication tier
+    runs at most this many uploads at once. This is separate from
+    rgw_lc_max_wp_worker, so that copying does not take the share of expiration
+    and transition.
+  default: 16
+  min: 1
+  services:
+  - rgw
+  see_also:
+  - rgw_lc_max_wp_worker
+- name: rgw_cloud_replication_retry_limit
+  type: int
+  level: advanced
+  desc: Tries for one object copy that the endpoint answers with 500 or 503
+  long_desc: The waits between tries follow rgw_cloud_tier_retry_delay_ms and
+    rgw_cloud_tier_retry_max_ms. An object that still fails is left for the
+    next pass and is not marked FAILED.
+  default: 3
+  min: 1
+  services:
+  - rgw
+  see_also:
+  - rgw_cloud_tier_retry_delay_ms
+  - rgw_cloud_tier_retry_max_ms
+- name: rgw_cloud_replication_max_consecutive_errors
+  type: uint
+  level: advanced
+  desc: Failed object copies in a row after which a pass leaves the bucket
+  long_desc: When this many object copies in a row fail, the destination is
+    taken to be at fault. The pass records why, saves its position, leaves the
+    bucket, and comes back with the next lifecycle pass.
+  default: 5
+  min: 1
+  services:
+  - rgw
+- name: rgw_cloud_replication_checkpoint_objects
+  type: uint
+  level: advanced
+  desc: Listed objects between two saved positions of a cloud replication pass
+  default: 10000
+  min: 1
+  services:
+  - rgw
+- name: rgw_cloud_replication_max_pass_secs
+  type: uint
+  level: advanced
+  desc: Longest time one cloud replication pass spends on one bucket
+  long_desc: A pass that reaches this time saves its position and leaves the
+    bucket; the next pass goes on from there. 0 means no limit other than the
+    end of the lifecycle work time.
+  default: 0
+  services:
+  - rgw
 - name: rgw_cloud_replication_vault_addr
   type: str
   level: advanced
@@ -676,6 +733,21 @@ options:
   type: str
   level: advanced
   desc: Path of the client key for the Vault server
+  services:
+  - rgw
+- name: rgw_cloud_replication_key_cache_secs
+  type: uint
+  level: advanced
+  desc: How long a bucket owner's key read from Vault is kept in memory
+  default: 300
+  services:
+  - rgw
+- name: rgw_cloud_replication_inject_mark_delay_ms
+  type: uint
+  level: dev
+  desc: Test only. Wait this long between an upload and the write of the
+    object's state, so a test can overwrite the object in between.
+  default: 0
   services:
   - rgw
 - name: rgw_restore_debug_interval

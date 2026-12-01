@@ -31,6 +31,7 @@
 #include "rgw_bucket.h"
 #include "rgw_bucket_layout.h"
 #include "rgw_lc.h"
+#include "rgw_cloud_replication.h"
 #include "rgw_string.h"
 #include "rgw_sal.h"
 #include "rgw_multi_del.h"
@@ -1979,9 +1980,27 @@ int RGWLC::bucket_lc_process(string& shard_id, LCWorker* worker,
     return -ENOENT;
   }
 
+  /* A bucket with a rule that copies it to a cloud-s3-replication tier is on the
+   * list too, with or without a lifecycle configuration. It is copied
+   * first, then its lifecycle rules run. */
+  const bool cloud_replication =
+    bucket->get_attrs().count(RGW_ATTR_CLOUD_REPLICATION) > 0;
+  if (cloud_replication) {
+    ret = rgw::cloud_replication::process_bucket(
+      this, driver, bucket.get(), worker->get_cloud_targets(),
+      [&] { return worker_should_stop(stop_at, once); }, yield);
+    if (ret < 0) {
+      ldpp_dout(this, 0) << "ERROR: cloud replication of bucket " << bucket_name
+			 << " returned ret=" << ret << dendl;
+    }
+  }
+
   map<string, bufferlist>::iterator aiter
     = bucket->get_attrs().find(RGW_ATTR_LC);
   if (aiter == bucket->get_attrs().end()) {
+    if (cloud_replication) {
+      return 0;
+    }
     ldpp_dout(this, 0) << "WARNING: bucket_attrs.find(RGW_ATTR_LC) failed for "
 		       << bucket_name << " (terminates bucket_lc_process(...))"
 		       << dendl;
@@ -3244,6 +3263,11 @@ int RGWLC::remove_bucket_config(const DoutPrefixProvider* dpp, optional_yield y,
 			 << b.name << " returned err=" << ret << dendl;
       return ret;
     }
+  }
+  if (update_attrs && attrs.count(RGW_ATTR_CLOUD_REPLICATION)) {
+    /* the lifecycle configuration is gone, but the bucket is still copied
+     * to a cloud-s3-replication tier, and that runs from the same list */
+    return 0;
   }
 
   ret = guard_lc_modify(dpp, driver, sal_lc.get(), b, cookie,

@@ -9,6 +9,7 @@
 #include "rgw_tag_s3.h"
 
 #include "rgw_bucket.h"
+#include "rgw_cloud_replication.h"
 #include "rgw_op.h"
 #include "rgw_bucket_sync.h"
 
@@ -3246,7 +3247,12 @@ int RGWBucketInstanceMetadataHandler::put_post(
     auto bucket = driver->get_bucket(bci.info);
     auto lc = driver->get_rgwlc();
 
+    // lifecycle visits a bucket with a lifecycle rule, and one with a rule
+    // that copies it to a cloud-s3-replication tier
     auto lc_it = bci.attrs.find(RGW_ATTR_LC);
+    if (lc_it == bci.attrs.end()) {
+      lc_it = bci.attrs.find(RGW_ATTR_CLOUD_REPLICATION);
+    }
     if (lc_it != bci.attrs.end()) {
       ldpp_dout(dpp, 20) << "set lc config for " << bci.info.bucket.name << dendl;
       ret = lc->set_bucket_config(dpp, y, bucket.get(), bci.attrs, nullptr);
@@ -3259,6 +3265,9 @@ int RGWBucketInstanceMetadataHandler::put_post(
 
     } else if (old_bci) {
       lc_it = old_bci->attrs.find(RGW_ATTR_LC);
+      if (lc_it == old_bci->attrs.end()) {
+        lc_it = old_bci->attrs.find(RGW_ATTR_CLOUD_REPLICATION);
+      }
       if (lc_it != old_bci->attrs.end()) {
         ldpp_dout(dpp, 20) << "remove lc config for " << old_bci->info.bucket.name << dendl;
         constexpr bool update_attrs = false;

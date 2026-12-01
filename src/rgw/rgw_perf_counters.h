@@ -125,6 +125,11 @@ enum {
   l_rgw_lc_per_bucket_obj_dm_expired,
   l_rgw_lc_per_bucket_obj_transitioned,
   l_rgw_lc_per_bucket_obj_mpu_aborted,
+  l_rgw_lc_per_bucket_cloud_repl_objects,
+  l_rgw_lc_per_bucket_cloud_repl_bytes,
+  l_rgw_lc_per_bucket_cloud_repl_pending,
+  l_rgw_lc_per_bucket_cloud_repl_failed,
+  l_rgw_lc_per_bucket_cloud_repl_oldest_pending,
 
   l_rgw_lc_per_bucket_last
 };

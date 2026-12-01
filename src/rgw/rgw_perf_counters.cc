@@ -300,6 +300,22 @@ void add_lc_counters(PerfCountersBuilder *pcb) {
   pcb->add_u64_counter(l_rgw_lc_per_bucket_obj_mpu_aborted,
                        "objects_mpu_aborted",
                        "Multipart uploads aborted by LC");
+  pcb->add_u64_counter(l_rgw_lc_per_bucket_cloud_repl_objects,
+                       "cloud_replication_objects",
+                       "Objects copied to the bucket's cloud-s3-replication tier");
+  pcb->add_u64_counter(l_rgw_lc_per_bucket_cloud_repl_bytes,
+                       "cloud_replication_bytes",
+                       "Bytes copied to the bucket's cloud-s3-replication tier");
+  pcb->add_u64(l_rgw_lc_per_bucket_cloud_repl_pending,
+               "cloud_replication_pending",
+               "Objects the last pass left without a copy");
+  pcb->add_u64(l_rgw_lc_per_bucket_cloud_repl_failed,
+               "cloud_replication_failed",
+               "Objects the last pass found marked FAILED");
+  pcb->add_u64(l_rgw_lc_per_bucket_cloud_repl_oldest_pending,
+               "cloud_replication_oldest_pending",
+               "Write time of the oldest object without a copy "
+               "(Unix epoch seconds, 0 if none)");
 }
 
 std::shared_ptr<PerfCounters> create_lc_counters(const std::string& name, CephContext *cct) {
