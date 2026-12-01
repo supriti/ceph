@@ -38,6 +38,7 @@
 
 #include "rgw_zone.h"
 #include "rgw_op.h"
+#include "rgw_cloud_replication.h"
 #include "rgw_rest.h"
 #include "rgw_acl.h"
 #include "rgw_acl_s3.h"
@@ -1766,6 +1767,18 @@ void RGWPutBucketReplication::execute(optional_yield y) {
     return;
   }
 
+  if (cloud_rule) {
+    op_ret = rgw::cloud_replication::put_rule(this, driver, s->bucket.get(),
+                                              *cloud_rule, &s->err.message, y);
+    return;
+  }
+  if (rgw::cloud_replication::get_rule(s->bucket->get_attrs(), nullptr)) {
+    s->err.message = "the bucket has a replication rule to a cloud-s3-replication "
+                     "tier. a bucket takes one kind of replication rule";
+    op_ret = -EINVAL;
+    return;
+  }
+
   op_ret = retry_raced_bucket_write(this, s->bucket.get(), [this, y] {
     auto sync_policy = (s->bucket->get_info().sync_policy ? *s->bucket->get_info().sync_policy : rgw_sync_policy_info());
 
@@ -1809,6 +1822,11 @@ void RGWDeleteBucketReplication::execute(optional_yield y)
                                          nullptr, nullptr, s->info, s->err, y);
   if (op_ret < 0) {
     ldpp_dout(this, 0) << "forward_request_to_master returned ret=" << op_ret << dendl;
+    return;
+  }
+
+  op_ret = rgw::cloud_replication::remove_rule(this, driver, s->bucket.get(), y);
+  if (op_ret < 0) {
     return;
   }
 

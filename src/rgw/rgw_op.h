@@ -213,6 +213,8 @@ int retry_raced_bucket_write(const DoutPrefixProvider *dpp,
   return r;
 }
 
+namespace rgw::cloud_replication { struct Rule; }
+
 /**
  * Provide the base class for all ops.
  */
@@ -685,6 +687,9 @@ class RGWPutBucketReplication : public RGWOp {
 protected:
   bufferlist in_data;
   std::vector<rgw_sync_policy_group> sync_policy_groups;
+  // set if the destination is a cloud-s3-replication tier. then there are no
+  // sync_policy_groups
+  std::shared_ptr<rgw::cloud_replication::Rule> cloud_rule;
 public:
   int verify_permission(optional_yield y) override;
   void execute(optional_yield y) override;
