@@ -48,6 +48,29 @@ struct RGWLCCloudTierCtx {
    * stays in the zone. */
   /* read through the decrypt step, so the copy is readable at the endpoint */
   bool decrypt{false};
+  /* headers to add to the upload, for example the endpoint's encryption */
+  std::map<std::string, std::string> extra_headers;
+  /* the name at the endpoint is the key, also for a noncurrent version: the
+   * target bucket is versioned and gets every version under its key */
+  bool keep_key_name{false};
+  /* false: the target bucket belongs to the bucket owner and is used as it
+   * is, never created or changed */
+  bool create_target_bucket{true};
+  /* switch versioning on in a target bucket this RGW has not used before */
+  bool version_target_bucket{false};
+  /* upload even if the endpoint has an object with this modification time */
+  bool force_upload{false};
+  /* an object at the endpoint with this modification time counts as the
+   * copy only if its ETag is the source's too. for sources whose ETag is the
+   * MD5 of their bytes, and endpoints that answer that MD5 */
+  bool verify_etag{false};
+  /* out: false if nothing was uploaded because the endpoint had the object */
+  bool uploaded{false};
+  /* out: the endpoint holds a newer write of this key; nothing was uploaded */
+  bool superseded{false};
+  /* out: the ETag the endpoint answered to an upload in one request */
+  std::string uploaded_etag;
+
   optional_yield y;
 
   RGWLCCloudTierCtx(CephContext* _cct, const DoutPrefixProvider *_dpp,
@@ -64,6 +87,12 @@ struct RGWLCCloudTierCtx {
 
 /* Transition object to cloud endpoint */
 int rgw_cloud_tier_transfer_object(RGWLCCloudTierCtx& tier_ctx, std::set<std::string>& cloud_targets);
+
+/* The same transfer for cloud replication, with its own number of tries on a
+ * transient error */
+int rgw_cloud_tier_copy_object(RGWLCCloudTierCtx& tier_ctx,
+                               std::set<std::string>& cloud_targets,
+                               int max_attempts);
 
 int rgw_cloud_tier_get_object(RGWLCCloudTierCtx& tier_ctx, bool head,
                          std::map<std::string, std::string>& headers,
@@ -88,5 +117,7 @@ int cloud_tier_restore(const DoutPrefixProvider *dpp,
 bool is_restore_in_progress(const DoutPrefixProvider *dpp,
                             std::map<std::string, std::string>& headers);
 
+/* max_attempts 0: take rgw_cloud_tier_retry_limit */
 int retry_on_transient_error(optional_yield y, const DoutPrefixProvider *dpp, CephContext *cct,
-                  const char *op_name, std::function<int()> op);
+                  const char *op_name, std::function<int()> op,
+                  int max_attempts = 0);

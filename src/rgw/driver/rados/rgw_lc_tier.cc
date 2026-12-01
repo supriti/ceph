@@ -36,9 +36,10 @@ using namespace std;
 
 int retry_on_transient_error(optional_yield y, const DoutPrefixProvider *dpp,
                   CephContext *cct, const char *op_name,
-                  std::function<int()> op)
+                  std::function<int()> op, int attempts)
 {
-  const int max_attempts = cct->_conf.get_val<int64_t>("rgw_cloud_tier_retry_limit");
+  const int max_attempts = attempts > 0 ? attempts :
+      cct->_conf.get_val<int64_t>("rgw_cloud_tier_retry_limit");
   const int64_t initial_ms = cct->_conf.get_val<int64_t>("rgw_cloud_tier_retry_delay_ms");
   const int64_t max_ms = cct->_conf.get_val<int64_t>("rgw_cloud_tier_retry_max_ms");
 
@@ -87,6 +88,8 @@ struct rgw_lc_obj_properties {
   uint64_t versioned_epoch{0};
   std::map<std::string, RGWTierACLMapping>& target_acl_mappings;
   std::string target_storage_class;
+  /* headers to add to the destination request */
+  const std::map<std::string, std::string>* extra_headers{nullptr};
 
   rgw_lc_obj_properties(ceph::real_time _mtime, std::string _etag,
       uint64_t _versioned_epoch, std::map<std::string,
@@ -161,8 +164,10 @@ static inline string make_target_obj_name(const RGWLCCloudTierCtx& tier_ctx)
                       tier_ctx.obj->get_name();
   }
   /** Append version ID for non-current objects (existing behavior),
-   * or for current objects when retain_current_version is enabled */
-  if (!tier_ctx.o.is_current() || tier_ctx.retain_current_version) {
+   * or for current objects when retain_current_version is enabled.
+   * Cloud replication sends every version to the key itself. */
+  if (!tier_ctx.keep_key_name &&
+      (!tier_ctx.o.is_current() || tier_ctx.retain_current_version)) {
     target_obj_name += get_key_instance(tier_ctx.obj->get_key());
   }
   return target_obj_name;
@@ -477,7 +482,8 @@ int rgw_cloud_tier_get_object(RGWLCCloudTierCtx& tier_ctx, bool head,
 
 static bool is_already_tiered(const DoutPrefixProvider *dpp,
                              std::map<std::string, std::string>& headers,
-                             ceph::real_time& mtime) {
+                             ceph::real_time& mtime,
+                             bool *newer = nullptr) {
   char buf[32];
   map<string, string> attrs = headers;
 
@@ -499,6 +505,14 @@ static bool is_already_tiered(const DoutPrefixProvider *dpp,
 
   if (!s.empty() && !strcmp(s.c_str(), buf)){
     return 1;
+  }
+  if (newer && !s.empty()) {
+    /* "<sec>.<nsec>", as init_send_attrs wrote it */
+    long long sec = 0, nsec = 0;
+    if (sscanf(s.c_str(), "%lld.%lld", &sec, &nsec) == 2) {
+      *newer = (sec > (long long)ut.sec()) ||
+               (sec == (long long)ut.sec() && nsec > (long long)ut.nsec());
+    }
   }
   return 0;
 }
@@ -940,6 +954,11 @@ void RGWLCCloudStreamPut::init_send_attrs(const DoutPrefixProvider *dpp,
   if (!rest_obj.key.instance.empty()) {
     attrs["x-amz-meta-rgwx-source-version-id"] = url_encode(rest_obj.key.instance);
   }
+  if (obj_properties.extra_headers) {
+    for (const auto& h : *obj_properties.extra_headers) {
+      attrs[h.first] = h.second;
+    }
+  }
   for (const auto& a : attrs) {
     ldpp_dout(dpp, 30) << "init_send_attrs attr[" << a.first << "] = " << a.second <<dendl;
   }
@@ -1069,6 +1088,7 @@ static int cloud_tier_plain_transfer(RGWLCCloudTierCtx& tier_ctx) {
   readf.reset(new RGWLCStreamRead(tier_ctx.cct, tier_ctx.dpp,
         tier_ctx.obj, tier_ctx.o.meta.mtime, tier_ctx.y));
   readf->set_decrypt(tier_ctx.decrypt);
+  obj_properties.extra_headers = &tier_ctx.extra_headers;
 
   std::shared_ptr<RGWLCCloudStreamPut> writef;
   writef.reset(new RGWLCCloudStreamPut(tier_ctx.dpp, obj_properties, tier_ctx.conn,
@@ -1076,6 +1096,12 @@ static int cloud_tier_plain_transfer(RGWLCCloudTierCtx& tier_ctx) {
 
   /* actual Read & Write */
   ret = cloud_tier_transfer_object(tier_ctx.dpp, readf.get(), writef.get());
+  if (ret == 0) {
+    std::string etag;
+    if (writef->get_etag(&etag)) {
+      tier_ctx.uploaded_etag = rgw_string_unquote(etag);
+    }
+  }
 
   return ret;
 }
@@ -1438,6 +1464,8 @@ static int cloud_tier_multipart_transfer(RGWLCCloudTierCtx& tier_ctx) {
         tier_ctx.o.versioned_epoch, tier_ctx.acl_mappings,
         tier_ctx.target_storage_class);
 
+  obj_properties.extra_headers = &tier_ctx.extra_headers;
+
   uint32_t part_size{0};
   uint32_t num_parts{0};
 
@@ -1563,12 +1591,27 @@ static int cloud_tier_check_object(RGWLCCloudTierCtx& tier_ctx, bool& already_ti
   /* Fetch Head object */
   ret = rgw_cloud_tier_get_object(tier_ctx, true, headers, nullptr, etag, accounted_size, attrs, nullptr);
 
+  if (ret == -ENOENT) {
+    /* not there yet: what a new object looks like */
+    ldpp_dout(tier_ctx.dpp, 20) << "HEAD from cloud for obj=" << tier_ctx.obj << " , ret = " << ret << dendl;
+    return ret;
+  }
   if (ret < 0) {
     ldpp_dout(tier_ctx.dpp, 0) << "ERROR: failed to fetch HEAD from cloud for obj=" << tier_ctx.obj << " , ret = " << ret << dendl;
     return ret;
   }
 
-  already_tiered = is_already_tiered(tier_ctx.dpp, headers, tier_ctx.o.meta.mtime);
+  already_tiered = is_already_tiered(tier_ctx.dpp, headers, tier_ctx.o.meta.mtime,
+                                     &tier_ctx.superseded);
+  if (already_tiered && tier_ctx.verify_etag && !etag.empty() &&
+      etag != tier_ctx.o.meta.etag) {
+    /* cloud replication: the endpoint has an upload of this object, but not
+     * with these bytes. an upload that arrived changed is sent again */
+    ldpp_dout(tier_ctx.dpp, 0) << "WARNING: obj=" << tier_ctx.obj
+        << " is at the cloud endpoint with ETag " << etag << ", the object has "
+        << tier_ctx.o.meta.etag << "; uploading it again" << dendl;
+    already_tiered = false;
+  }
 
   if (already_tiered) {
     ldpp_dout(tier_ctx.dpp, 20) << "is_already_tiered true" << dendl;
@@ -1595,6 +1638,21 @@ static int cloud_tier_bucket_exists(RGWLCCloudTierCtx& tier_ctx)
                                << " returned ret=" << ret << dendl;
   }
   return ret;
+}
+
+/* Cloud replication of a versioned bucket: every version is written to its
+ * key, so the target bucket has to keep versions too. */
+static int cloud_tier_enable_versioning(RGWLCCloudTierCtx& tier_ctx)
+{
+  bufferlist out_bl;
+  bufferlist bl;
+  bl.append("<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+            "<Status>Enabled</Status></VersioningConfiguration>");
+  rgw_http_param_pair params[] = { { "versioning", nullptr }, { nullptr, nullptr } };
+  string resource = tier_ctx.target_bucket_name;
+
+  return tier_ctx.conn.send_resource(tier_ctx.dpp, "PUT", resource, params,
+                                     nullptr, out_bl, &bl, nullptr, tier_ctx.y);
 }
 
 static int cloud_tier_create_bucket(RGWLCCloudTierCtx& tier_ctx, bool with_tags = true) {
@@ -1707,11 +1765,15 @@ static int cloud_tier_create_bucket(RGWLCCloudTierCtx& tier_ctx, bool with_tags 
 static int do_cloud_tier_transfer_object(RGWLCCloudTierCtx& tier_ctx, std::set<std::string>& cloud_targets) {
   int ret = 0;
 
-  // check if target bucket is in local cache
-  auto it = cloud_targets.find(tier_ctx.target_bucket_name);
+  // check if target bucket is in local cache. a bucket that must be versioned
+  // has an entry of its own, so that one made before the source bucket was
+  // versioned is looked at again
+  const std::string cache_key = tier_ctx.version_target_bucket ?
+      tier_ctx.target_bucket_name + "?versioning" : tier_ctx.target_bucket_name;
+  auto it = cloud_targets.find(cache_key);
   tier_ctx.target_bucket_created = (it != cloud_targets.end());
 
-  if (!tier_ctx.target_bucket_created) {
+  if (!tier_ctx.target_bucket_created && tier_ctx.create_target_bucket) {
     // not in cache; check if bucket exists on remote
     ret = cloud_tier_bucket_exists(tier_ctx);
     if (ret == -EBUSY) return ret;
@@ -1726,8 +1788,16 @@ static int do_cloud_tier_transfer_object(RGWLCCloudTierCtx& tier_ctx, std::set<s
       ldpp_dout(tier_ctx.dpp, 0) << "ERROR: failed to check target bucket on the cloud endpoint ret=" << ret << dendl;
       return ret;
     }
+    if (tier_ctx.version_target_bucket) {
+      ret = cloud_tier_enable_versioning(tier_ctx);
+      if (ret < 0) {
+        ldpp_dout(tier_ctx.dpp, 0) << "ERROR: failed to enable versioning on target bucket "
+                                   << tier_ctx.target_bucket_name << " ret=" << ret << dendl;
+        return ret;
+      }
+    }
     tier_ctx.target_bucket_created = true;
-    cloud_targets.insert(tier_ctx.target_bucket_name);
+    cloud_targets.insert(cache_key);
   }
 
   /* Since multiple zones may try to transition the same object to the cloud,
@@ -1735,17 +1805,30 @@ static int do_cloud_tier_transfer_object(RGWLCCloudTierCtx& tier_ctx, std::set<s
    * effort, do not bail out in case of any errors.
    */
   bool already_tiered = false;
-  ret = cloud_tier_check_object(tier_ctx, already_tiered);
+  tier_ctx.uploaded = false;
+  tier_ctx.superseded = false;
+  if (!tier_ctx.force_upload) {
+    ret = cloud_tier_check_object(tier_ctx, already_tiered);
 
-  if (ret == -EBUSY) return ret;
-  if (ret < 0) {
-    ldpp_dout(tier_ctx.dpp, 0) << "ERROR: failed to check object on the cloud endpoint ret=" << ret << dendl;
+    if (ret == -EBUSY) return ret;
+    if (ret < 0 && ret != -ENOENT) {
+      ldpp_dout(tier_ctx.dpp, 0) << "ERROR: failed to check object on the cloud endpoint ret=" << ret << dendl;
+    }
   }
 
   if (already_tiered) {
     ldpp_dout(tier_ctx.dpp, 20) << "Object (" << tier_ctx.o.key << ") is already tiered" << dendl;
     return 0;
   }
+  if (tier_ctx.keep_key_name && tier_ctx.superseded) {
+    /* cloud replication: the endpoint has a later write of this key, from a
+     * zone that is ahead of this one or from a faster worker. never put an
+     * older one over it */
+    ldpp_dout(tier_ctx.dpp, 10) << "Object (" << tier_ctx.o.key
+        << ") is older than its copy at the cloud endpoint, not uploading" << dendl;
+    return 0;
+  }
+  tier_ctx.superseded = false;
 
   uint64_t size = tier_ctx.o.meta.size;
   uint64_t multipart_sync_threshold = tier_ctx.multipart_sync_threshold;
@@ -1763,6 +1846,8 @@ static int do_cloud_tier_transfer_object(RGWLCCloudTierCtx& tier_ctx, std::set<s
 
   if (ret < 0) {
     ldpp_dout(tier_ctx.dpp, 0) << "ERROR: failed to transition object ret=" << ret << dendl;
+  } else {
+    tier_ctx.uploaded = true;
   }
 
   return ret;
@@ -1771,4 +1856,12 @@ static int do_cloud_tier_transfer_object(RGWLCCloudTierCtx& tier_ctx, std::set<s
 int rgw_cloud_tier_transfer_object(RGWLCCloudTierCtx& tier_ctx, std::set<std::string>& cloud_targets) {
   return retry_on_transient_error(tier_ctx.y, tier_ctx.dpp, tier_ctx.cct, __func__,
       [&]() { return do_cloud_tier_transfer_object(tier_ctx, cloud_targets); });
+}
+
+int rgw_cloud_tier_copy_object(RGWLCCloudTierCtx& tier_ctx,
+                               std::set<std::string>& cloud_targets,
+                               int max_attempts) {
+  return retry_on_transient_error(tier_ctx.y, tier_ctx.dpp, tier_ctx.cct, __func__,
+      [&]() { return do_cloud_tier_transfer_object(tier_ctx, cloud_targets); },
+      std::max(1, max_attempts));
 }
