@@ -47,6 +47,8 @@
     bucket check unlinked            check for object versions that are not visible in a bucket listing 
     bucket check orphan              check versioned buckets for list entries without corresponding instance entries
     bucket chown                     link bucket to specified user and update its object ACLs
+    bucket cloud-replication status  show the rule and the state of a bucket's replication to a cloud-s3-replication tier
+    bucket cloud-replication resync  send every object of the bucket to its cloud-s3-replication tier again
     bucket reshard                   reshard bucket
     bucket set-min-shards            set the minimum number of shards that dynamic resharding will consider for a bucket
     bucket rewrite                   rewrite all objects in the specified bucket
