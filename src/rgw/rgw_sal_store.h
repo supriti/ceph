@@ -223,6 +223,20 @@ class StoreBucket : public Bucket {
     virtual void set_version(obj_version &ver) override { bucket_version = ver; }
     virtual bool versioned() override { return info.versioned(); }
     virtual bool versioning_enabled() override { return info.versioning_enabled(); }
+    virtual int read_cloud_replication_status(const DoutPrefixProvider* dpp,
+                                              optional_yield y,
+                                              bufferlist& bl) override {
+      return -ENOTSUP;
+    }
+    virtual int write_cloud_replication_status(const DoutPrefixProvider* dpp,
+                                               optional_yield y,
+                                               bufferlist& bl) override {
+      return -ENOTSUP;
+    }
+    virtual int remove_cloud_replication_status(const DoutPrefixProvider* dpp,
+                                                optional_yield y) override {
+      return -ENOTSUP;
+    }
     virtual rgw_bucket& get_key() override { return info.bucket; }
     virtual RGWBucketInfo& get_info() override { return info; }
     virtual void print(std::ostream& out) const override { out << info.bucket; }
@@ -369,6 +383,16 @@ class StoreObject : public Object {
       /* Return failure here, so stores which don't transition to cloud will
        * work with lifecycle */
       return -1;
+    }
+    virtual int copy_to_cloud(Bucket* bucket,
+			   rgw::sal::PlacementTier* tier,
+			   rgw_bucket_dir_entry& o,
+			   rgw::cloud_replication::CopyRequest& req,
+			   std::set<std::string>& cloud_targets,
+			   CephContext* cct,
+			   const DoutPrefixProvider* dpp,
+			   optional_yield y) override {
+      return -ENOTSUP;
     }
     virtual int restore_obj_from_cloud(Bucket* bucket,
 			   rgw::sal::PlacementTier* tier,
