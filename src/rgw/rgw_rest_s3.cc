@@ -49,6 +49,8 @@
 #include "rgw_policy_s3.h"
 #include "driver/rados/rgw_user.h"
 #include "rgw_cors.h"
+#include "rgw_cloud_replication.h"
+#include "rgw_zone_features.h"
 #include "rgw_cors_s3.h"
 #include "rgw_tag_s3.h"
 
@@ -629,9 +631,15 @@ int RGWGetObj_ObjStore_S3::send_response_data(bufferlist& bl, off_t bl_ofs,
   } else {
     dump_header(s, "x-rgw-object-type", "Normal");
   }
-  // replication status
-  if (auto i = attrs.find(RGW_ATTR_OBJ_REPLICATION_STATUS);
-      i != attrs.end()) {
+  // replication status. a bucket with a rule to a cloud-s3-replication tier
+  // answers from the state that cloud replication keeps on the object
+  if (auto st = (s->bucket && s->object) ?
+          rgw::cloud_replication::status_header(driver, s->bucket.get(), attrs,
+                                                s->object->get_key(), lastmod)
+          : std::nullopt) {
+    dump_header(s, "x-amz-replication-status", *st);
+  } else if (auto i = attrs.find(RGW_ATTR_OBJ_REPLICATION_STATUS);
+             i != attrs.end()) {
     dump_header(s, "x-amz-replication-status", i->second);
   }
   if (auto i = attrs.find(RGW_ATTR_OBJ_REPLICATION_TRACE);
@@ -1674,6 +1682,15 @@ void RGWGetBucketReplication_ObjStore_S3::send_response_data()
   end_header(s, this, to_mime_type(s->format));
   dump_start(s);
 
+  if (rgw::cloud_replication::Rule rule;
+      !op_ret && rgw::cloud_replication::get_rule(s->bucket->get_attrs(), &rule)) {
+    s->formatter->open_object_section_in_ns("ReplicationConfiguration", XMLNS_AWS_S3);
+    rule.dump_xml(s->formatter);
+    s->formatter->close_section();
+    rgw_flush_formatter_and_reset(s, s->formatter);
+    return;
+  }
+
   ReplicationConfiguration conf;
 
   if (s->bucket->get_info().sync_policy) {
@@ -1716,6 +1733,32 @@ int RGWPutBucketReplication_ObjStore_S3::get_params(optional_yield y)
 
   if (!parser.parse(data.c_str(), data.length(), 1)) {
     return -ERR_MALFORMED_XML;
+  }
+
+  // a rule whose destination is a cloud-s3-replication tier is not a sync policy
+  if (rgw::cloud_replication::is_cloud_replication_config(data)) {
+    cloud_rule = std::make_shared<rgw::cloud_replication::Rule>();
+    r = rgw::cloud_replication::parse_rule(data, cloud_rule.get(),
+                                           &s->err.message);
+    if (r < 0) {
+      return r;
+    }
+    if (!driver->is_meta_master()) {
+      in_data = std::move(data);
+    }
+    return 0;
+  }
+
+  // a rule to another zone needs a zonegroup sync policy. without one this
+  // call was not offered at all before cloud replication; keep that answer
+  {
+    RGWBucketSyncPolicyHandlerRef sync_policy_handler;
+    int ret = driver->get_sync_policy_handler(s, std::nullopt, std::nullopt,
+                                              &sync_policy_handler, y);
+    if (ret < 0 || !sync_policy_handler ||
+        sync_policy_handler->is_legacy_config()) {
+      return -ERR_METHOD_NOT_ALLOWED;
+    }
   }
 
   ReplicationConfiguration conf;
@@ -5661,8 +5704,11 @@ RGWOp *RGWHandler_REST_Bucket_S3::op_put()
     RGWBucketSyncPolicyHandlerRef sync_policy_handler;
     int ret = driver->get_sync_policy_handler(s, nullopt, nullopt,
 					     &sync_policy_handler, null_yield);
-    if (ret < 0 || !sync_policy_handler ||
-        sync_policy_handler->is_legacy_config()) {
+    // replication to a cloud-s3-replication tier does not need a sync policy
+    if ((ret < 0 || !sync_policy_handler ||
+         sync_policy_handler->is_legacy_config()) &&
+        !driver->get_zone()->get_zonegroup().supports(
+            rgw::zone_features::cloud_replication)) {
       return nullptr;
     }
 
