@@ -55,6 +55,19 @@ int reconstitute_actual_key_from_sse_s3(const DoutPrefixProvider *dpp,
                                         optional_yield y,
                                         std::string& actual_key);
 
+/**
+ * Read a bucket owner's S3 key for cloud replication from Vault.
+ * path is appended to rgw_cloud_replication_vault_prefix. The secret is a KV
+ * version 2 secret with the fields access_key and secret_key.
+ * -ENOENT if there is no such secret.
+ */
+int get_cloud_replication_key_from_vault(const DoutPrefixProvider *dpp,
+                                         CephContext *cct,
+                                         std::string_view path,
+                                         optional_yield y,
+                                         std::string& access_key,
+                                         std::string& secret_key);
+
 int create_sse_s3_bucket_key(const DoutPrefixProvider *dpp,
                              const std::string& actual_key,
                              optional_yield y);

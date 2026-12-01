@@ -1184,6 +1184,113 @@ public:
   };
 };
 
+/* Where bucket owners' keys for cloud replication are kept. A setup of its
+ * own, apart from the encryption keys: RGW's Vault policy for this prefix
+ * should allow reading only. */
+class CloudReplicationContext : public SSEContext {
+  const std::string backend_{"vault"};
+  const std::string engine_{"kv"};
+  std::string addr_, auth_, namespace_, prefix_;
+  std::string cacert_, clientcert_, clientkey_, token_file_;
+  bool verify_ssl_;
+public:
+  CloudReplicationContext(CephContext *cct)
+    : addr_(cct->_conf.get_val<std::string>("rgw_cloud_replication_vault_addr")),
+      auth_(cct->_conf.get_val<std::string>("rgw_cloud_replication_vault_auth")),
+      namespace_(cct->_conf.get_val<std::string>("rgw_cloud_replication_vault_namespace")),
+      prefix_(cct->_conf.get_val<std::string>("rgw_cloud_replication_vault_prefix")),
+      cacert_(cct->_conf.get_val<std::string>("rgw_cloud_replication_vault_ssl_cacert")),
+      clientcert_(cct->_conf.get_val<std::string>("rgw_cloud_replication_vault_ssl_clientcert")),
+      clientkey_(cct->_conf.get_val<std::string>("rgw_cloud_replication_vault_ssl_clientkey")),
+      token_file_(cct->_conf.get_val<std::string>("rgw_cloud_replication_vault_token_file")),
+      verify_ssl_(cct->_conf.get_val<bool>("rgw_cloud_replication_vault_verify_ssl")) {}
+  const std::string & backend() override { return backend_; }
+  const std::string & addr() override { return addr_; }
+  const std::string & auth() override { return auth_; }
+  const std::string & k_namespace() override { return namespace_; }
+  const std::string & prefix() override { return prefix_; }
+  const std::string & secret_engine() override { return engine_; }
+  const std::string & ssl_cacert() override { return cacert_; }
+  const std::string & ssl_clientcert() override { return clientcert_; }
+  const std::string & ssl_clientkey() override { return clientkey_; }
+  const std::string & token_file() override { return token_file_; }
+  const bool verify_ssl() override { return verify_ssl_; }
+};
+
+/* Reads an S3 key pair, not an encryption key, with the Vault client above */
+class CloudReplicationKeyEngine : public VaultSecretEngine {
+public:
+  CloudReplicationKeyEngine(CephContext *cct, SSEContext& kctx)
+    : VaultSecretEngine(cct, kctx) {}
+
+  int get_key(const DoutPrefixProvider *dpp, std::string_view,
+              optional_yield, std::string&) override {
+    return -ENOTSUP;
+  }
+
+  int get_key_pair(const DoutPrefixProvider *dpp, std::string_view path,
+                   optional_yield y, std::string& access_key,
+                   std::string& secret_key) {
+    ZeroPoolDocument d;
+    bufferlist secret_bl;
+
+    int res = send_request(dpp, path, y, secret_bl);
+    if (res < 0) {
+      return res;
+    }
+    secret_bl.append('\0');
+    rapidjson::StringStream isw(secret_bl.c_str());
+    d.ParseStream<>(isw);
+    const bool bad = d.HasParseError();
+    secret_bl.zero();
+    if (bad) {
+      ldpp_dout(dpp, 0) << "ERROR: Failed to parse JSON response from Vault" << dendl;
+      return -EINVAL;
+    }
+
+    /* KV version 2 answers { "data": { "data": { ...fields... } } }. A path
+     * without a secret answers 404 with { "errors": [] } */
+    ZeroPoolValue *v = &d;
+    for (const char *elem : {"data", "data"}) {
+      auto itr = v->IsObject() ? v->FindMember(elem) : v->MemberEnd();
+      if (!v->IsObject() || itr == v->MemberEnd()) {
+        return -ENOENT;
+      }
+      v = &itr->value;
+    }
+    if (!v->IsObject()) {
+      return -ENOENT;
+    }
+    auto a = v->FindMember("access_key");
+    auto s = v->FindMember("secret_key");
+    if (a == v->MemberEnd() || s == v->MemberEnd() ||
+        !a->value.IsString() || !s->value.IsString() ||
+        a->value.GetStringLength() == 0 || s->value.GetStringLength() == 0) {
+      ldpp_dout(dpp, 0) << "ERROR: the Vault secret has no access_key and secret_key" << dendl;
+      return -ENOENT;
+    }
+    access_key = a->value.GetString();
+    secret_key = s->value.GetString();
+    return 0;
+  }
+};
+
+int get_cloud_replication_key_from_vault(const DoutPrefixProvider *dpp,
+                                         CephContext *cct,
+                                         std::string_view path,
+                                         optional_yield y,
+                                         std::string& access_key,
+                                         std::string& secret_key)
+{
+  CloudReplicationContext kctx{cct};
+  if (kctx.addr().empty()) {
+    ldpp_dout(dpp, 0) << "ERROR: rgw_cloud_replication_vault_addr is not set" << dendl;
+    return -EINVAL;
+  }
+  CloudReplicationKeyEngine engine(cct, kctx);
+  return engine.get_key_pair(dpp, path, y, access_key, secret_key);
+}
+
 static int maybe_cache_kms_fetch(
     const DoutPrefixProvider* dpp, const std::string& cache_prefix,
     const std::string& key_id, rgw::kms::KMSCache* kms_cache,

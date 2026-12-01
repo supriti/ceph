@@ -608,6 +608,76 @@ options:
   services:
   - rgw
   with_legacy: true
+- name: rgw_cloud_replication_vault_addr
+  type: str
+  level: advanced
+  desc: Vault server that holds bucket owners' keys for cloud replication
+  long_desc: Used for a cloud-s3-replication tier with owner_credentials. The key of a
+    bucket owner for a tier is read from
+    <rgw_cloud_replication_vault_prefix>/<bucket owner>/<tier>, a KV version 2
+    secret with the fields access_key and secret_key.
+  services:
+  - rgw
+  see_also:
+  - rgw_cloud_replication_vault_prefix
+  - rgw_cloud_replication_vault_auth
+- name: rgw_cloud_replication_vault_auth
+  type: str
+  level: advanced
+  desc: How RGW authenticates to the Vault server for cloud replication
+  default: token
+  enum_values:
+  - token
+  - agent
+  services:
+  - rgw
+  see_also:
+  - rgw_cloud_replication_vault_token_file
+- name: rgw_cloud_replication_vault_token_file
+  type: str
+  level: advanced
+  desc: File with the Vault token, if the authentication method is token
+  services:
+  - rgw
+- name: rgw_cloud_replication_vault_prefix
+  type: str
+  level: advanced
+  desc: Vault path under which bucket owners' keys are kept
+  long_desc: RGW's Vault policy should allow reading under this path only.
+  default: /v1/secret/data/rgw-cloud-replication
+  services:
+  - rgw
+- name: rgw_cloud_replication_vault_namespace
+  type: str
+  level: advanced
+  desc: Vault namespace for cloud replication keys
+  services:
+  - rgw
+- name: rgw_cloud_replication_vault_verify_ssl
+  type: bool
+  level: advanced
+  desc: Verify the Vault server's certificate
+  default: true
+  services:
+  - rgw
+- name: rgw_cloud_replication_vault_ssl_cacert
+  type: str
+  level: advanced
+  desc: Path of the CA certificate for the Vault server
+  services:
+  - rgw
+- name: rgw_cloud_replication_vault_ssl_clientcert
+  type: str
+  level: advanced
+  desc: Path of the client certificate for the Vault server
+  services:
+  - rgw
+- name: rgw_cloud_replication_vault_ssl_clientkey
+  type: str
+  level: advanced
+  desc: Path of the client key for the Vault server
+  services:
+  - rgw
 - name: rgw_restore_debug_interval
   type: int
   level: dev
