@@ -63,6 +63,7 @@ extern "C" {
 #include "rgw_otp.h"
 #include "rgw_rados.h"
 #include "rgw_acl.h"
+#include "rgw_cloud_replication.h"
 #include "rgw_acl_s3.h"
 #include "rgw_datalog.h"
 #include "rgw_lc.h"
@@ -192,6 +193,8 @@ void usage()
   cout << "  bucket check olh                 check for olh index entries and objects that are pending removal\n";
   cout << "  bucket check unlinked            check for object versions that are not visible in a bucket listing \n";
   cout << "  bucket chown                     link bucket to specified user and update its object ACLs\n";
+  cout << "  bucket cloud-replication status  show the rule and the state of a bucket's replication to a cloud-s3-replication tier\n";
+  cout << "  bucket cloud-replication resync  send every object of the bucket to its cloud-s3-replication tier again\n";
   cout << "  bucket reshard                   reshard bucket\n";
   cout << "  bucket set-min-shards            set the minimum number of shards that dynamic resharding will consider for a bucket\n";
   cout << "  bucket rewrite                   rewrite all objects in the specified bucket\n";
@@ -620,6 +623,8 @@ static SimpleCmd::Commands all_cmds = {
   { "bucket unlink", OPT::BUCKET_UNLINK },
 #endif
   { "bucket layout", OPT::BUCKET_LAYOUT },
+  { "bucket cloud-replication status", OPT::BUCKET_CLOUD_REPLICATION_STATUS },
+  { "bucket cloud-replication resync", OPT::BUCKET_CLOUD_REPLICATION_RESYNC },
   { "bucket stats", OPT::BUCKET_STATS },
   { "bucket suspend", OPT::BUCKET_SUSPEND },
   { "bucket unsuspend", OPT::BUCKET_UNSUSPEND },
@@ -4464,6 +4469,7 @@ int main(int argc, const char **argv)
 			 OPT::BUCKETS_LIST,
 			 OPT::BUCKET_LIMIT_CHECK,
 			 OPT::BUCKET_LAYOUT,
+			 OPT::BUCKET_CLOUD_REPLICATION_STATUS,
 			 OPT::BUCKET_STATS,
 #ifdef WITH_RADOSGW_RADOS
 			 OPT::BUCKET_SYNC_CHECKPOINT,
@@ -7862,6 +7868,57 @@ int main(int argc, const char **argv)
     const auto& bucket_info = bucket->get_info();
     formatter->open_object_section("layout");
     encode_json("layout", bucket_info.layout, formatter.get());
+    formatter->close_section();
+    formatter->flush(cout);
+  }
+
+  if (opt_cmd == OPT::BUCKET_CLOUD_REPLICATION_STATUS ||
+      opt_cmd == OPT::BUCKET_CLOUD_REPLICATION_RESYNC) {
+    if (bucket_name.empty()) {
+      cerr << "ERROR: bucket not specified" << std::endl;
+      return EINVAL;
+    }
+    int ret = init_bucket(tenant, bucket_name, bucket_id, &bucket);
+    if (ret < 0) {
+      return -ret;
+    }
+    rgw::cloud_replication::Rule rule;
+    if (!rgw::cloud_replication::get_rule(bucket->get_attrs(), &rule)) {
+      cerr << "ERROR: bucket " << bucket_name
+           << " has no replication rule to a cloud-s3-replication tier" << std::endl;
+      return ENOENT;
+    }
+    if (opt_cmd == OPT::BUCKET_CLOUD_REPLICATION_RESYNC) {
+      ret = rgw::cloud_replication::resync(dpp(), driver, bucket.get(), null_yield);
+      if (ret < 0) {
+        cerr << "ERROR: failed to store the rule: " << cpp_strerror(-ret) << std::endl;
+        return -ret;
+      }
+      rgw::cloud_replication::get_rule(bucket->get_attrs(), &rule);
+    }
+    formatter->open_object_section("cloud_replication");
+    formatter->open_object_section("rule");
+    formatter->dump_string("id", rule.id);
+    formatter->dump_bool("enabled", rule.enabled);
+    formatter->dump_string("prefix", rule.prefix);
+    formatter->dump_string("tier", rule.tier);
+    formatter->dump_string("dest_bucket", rule.dest_bucket);
+    formatter->dump_unsigned("generation", rule.generation);
+    formatter->close_section();
+    rgw::cloud_replication::BucketStatus status;
+    ret = rgw::cloud_replication::read_status(dpp(), bucket.get(), &status, null_yield);
+    if (ret < 0 && ret != -ENOENT) {
+      cerr << "ERROR: failed to read the status: " << cpp_strerror(-ret) << std::endl;
+      return -ret;
+    }
+    formatter->open_object_section("status");
+    if (ret == 0 && status.generation == rule.generation) {
+      status.dump(formatter.get());
+    } else {
+      // no pass has looked at the bucket under this rule yet
+      rgw::cloud_replication::BucketStatus{}.dump(formatter.get());
+    }
+    formatter->close_section();
     formatter->close_section();
     formatter->flush(cout);
   }
