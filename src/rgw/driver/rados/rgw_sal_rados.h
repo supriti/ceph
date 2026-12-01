@@ -44,6 +44,7 @@ public:
 
   virtual const std::string& get_tier_type() { return tier.tier_type; }
   virtual bool is_tier_type_s3() { return (tier.is_tier_type_s3()); }
+  virtual const RGWZoneGroupPlacementTier* get_zonegroup_tier() override { return &tier; }
   virtual const std::string& get_storage_class() { return tier.storage_class; }
   virtual bool retain_head_object() { return tier.retain_head_object; }
   virtual bool retain_current_version() { return tier.retain_current_version; }
@@ -85,6 +86,12 @@ public:
     return group.zones.size();
   }
   virtual int get_placement_tier(const rgw_placement_rule& rule, std::unique_ptr<PlacementTier>* tier);
+  virtual bool supports(std::string_view feature) const override {
+    return group.supports(feature);
+  }
+  virtual bool is_master_zone(const std::string& zone_id) const override {
+    return group.master_zone.id == zone_id;
+  }
   virtual int get_zone_by_id(const std::string& id, std::unique_ptr<Zone>* zone) override;
   virtual int get_zone_by_name(const std::string& name, std::unique_ptr<Zone>* zone) override;
   virtual int list_zones(std::list<std::string>& zone_ids) override;
@@ -651,6 +658,14 @@ class RadosObject : public StoreObject {
 			   bool update_object,
 			   const DoutPrefixProvider* dpp,
 			   optional_yield y) override;
+    virtual int copy_to_cloud(Bucket* bucket,
+			   rgw::sal::PlacementTier* tier,
+			   rgw_bucket_dir_entry& o,
+			   rgw::cloud_replication::CopyRequest& req,
+			   std::set<std::string>& cloud_targets,
+			   CephContext* cct,
+			   const DoutPrefixProvider* dpp,
+			   optional_yield y) override;
     virtual int restore_obj_from_cloud(Bucket* bucket,
 			   rgw::sal::PlacementTier* tier,
 			   CephContext* cct,
@@ -770,6 +785,14 @@ class RadosBucket : public StoreBucket {
     virtual int check_empty(const DoutPrefixProvider* dpp, optional_yield y) override;
     virtual int check_quota(const DoutPrefixProvider *dpp, RGWQuota& quota, uint64_t obj_size, optional_yield y, bool check_size_only = false) override;
     virtual int merge_and_store_attrs(const DoutPrefixProvider* dpp, Attrs& attrs, optional_yield y) override;
+      virtual int read_cloud_replication_status(const DoutPrefixProvider* dpp,
+                                                optional_yield y,
+                                                bufferlist& bl) override;
+      virtual int write_cloud_replication_status(const DoutPrefixProvider* dpp,
+                                                 optional_yield y,
+                                                 bufferlist& bl) override;
+      virtual int remove_cloud_replication_status(const DoutPrefixProvider* dpp,
+                                                  optional_yield y) override;
     virtual int try_refresh_info(const DoutPrefixProvider* dpp, ceph::real_time* pmtime, optional_yield y) override;
     virtual int read_usage(const DoutPrefixProvider *dpp, uint64_t start_epoch, uint64_t end_epoch, uint32_t max_entries,
 			   bool* is_truncated, RGWUsageIter& usage_iter,

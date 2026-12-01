@@ -72,6 +72,7 @@
 #include "rgw_tracer.h"
 #include "rgw_zone.h"
 #include "rgw_restore.h"
+#include "rgw_cloud_replication.h"
 #include "rgw_multipart_meta_filter.h"
 #include "yield_completion.h"
 
@@ -446,10 +447,14 @@ int RadosBucket::remove(const DoutPrefixProvider* dpp,
   }
 
   // remove lifecycle config, if any (XXX note could be made generic)
-  if (get_attrs().count(RGW_ATTR_LC)) {
+  if (get_attrs().count(RGW_ATTR_LC) ||
+      get_attrs().count(RGW_ATTR_CLOUD_REPLICATION)) {
     constexpr bool update_attrs = false; // don't update xattrs, we're deleting
     (void) store->getRados()->get_lc()->remove_bucket_config(
       dpp, y, this, update_attrs);
+  }
+  if (get_attrs().count(RGW_ATTR_CLOUD_REPLICATION)) {
+    (void) remove_cloud_replication_status(dpp, y);
   }
 
   // remove bucket-topic mapping
@@ -1070,6 +1075,44 @@ int RadosBucket::check_quota(const DoutPrefixProvider *dpp, RGWQuota& quota, uin
 {
     return store->getRados()->check_quota(dpp, info.owner, get_key(),
 					  quota, obj_size, y, check_size_only);
+}
+
+/* What cloud replication knows about a bucket lives in the zone's log pool,
+ * next to the status objects of cloud transition's multipart uploads. It is
+ * not bucket metadata: a zone that is not the metadata master writes it, and
+ * it must not be synced. */
+static std::string cloud_replication_status_oid(const RGWBucketInfo& info)
+{
+  return "cloud_replication.status." + info.bucket.bucket_id;
+}
+
+int RadosBucket::read_cloud_replication_status(const DoutPrefixProvider* dpp,
+                                               optional_yield y,
+                                               bufferlist& bl)
+{
+  const rgw_pool& pool = store->svc()->zone->get_zone_params().log_pool;
+  return rgw_get_system_obj(store->svc()->sysobj, pool,
+                            cloud_replication_status_oid(info), bl,
+                            nullptr, nullptr, y, dpp);
+}
+
+int RadosBucket::write_cloud_replication_status(const DoutPrefixProvider* dpp,
+                                                optional_yield y,
+                                                bufferlist& bl)
+{
+  const rgw_pool& pool = store->svc()->zone->get_zone_params().log_pool;
+  return rgw_put_system_obj(dpp, store->svc()->sysobj, pool,
+                            cloud_replication_status_oid(info), bl, false,
+                            nullptr, real_time(), y);
+}
+
+int RadosBucket::remove_cloud_replication_status(const DoutPrefixProvider* dpp,
+                                                 optional_yield y)
+{
+  const rgw_pool& pool = store->svc()->zone->get_zone_params().log_pool;
+  int r = rgw_delete_system_obj(dpp, store->svc()->sysobj, pool,
+                                cloud_replication_status_oid(info), nullptr, y);
+  return r == -ENOENT ? 0 : r;
 }
 
 int RadosBucket::merge_and_store_attrs(const DoutPrefixProvider* dpp, Attrs& new_attrs, optional_yield y)
@@ -3663,6 +3706,74 @@ int RadosObject::transition_to_cloud(Bucket* bucket,
   }
 
   return ret;
+}
+
+int RadosObject::copy_to_cloud(Bucket* bucket,
+			   rgw::sal::PlacementTier* tier,
+			   rgw_bucket_dir_entry& o,
+			   rgw::cloud_replication::CopyRequest& req,
+			   std::set<std::string>& cloud_targets,
+			   CephContext* cct,
+			   const DoutPrefixProvider* dpp,
+			   optional_yield y)
+{
+  rgw::sal::RadosPlacementTier* rtier = static_cast<rgw::sal::RadosPlacementTier*>(tier);
+  const RGWZoneGroupPlacementTier& rt = rtier->get_rt();
+  if (!rt.is_tier_type_s3_replication()) {
+    return -EINVAL;
+  }
+  const RGWZoneGroupPlacementTierS3& s3 = rt.t.s3;
+  const rgw::sal::ZoneGroup& zonegroup = store->get_zone()->get_zonegroup();
+
+  string bucket_name = req.dest_bucket;
+  if (bucket_name.empty()) {
+    std::string owner;
+    if (const auto* acct = std::get_if<rgw_account_id>(&bucket->get_owner()); acct) {
+      owner = *acct;
+    } else if (const auto* user = std::get_if<rgw_user>(&bucket->get_owner()); user) {
+      owner = user->id;
+    }
+    bucket_name = s3.make_target_bucket_name(zonegroup.get_name(),
+        tier->get_storage_class(), bucket->get_name(),
+        bucket->get_tenant(), owner);
+  }
+
+  string id = "cloudid";
+  RGWAccessKey key = req.key ? *req.key : s3.key;
+  S3RESTConn conn(cct, id, { s3.endpoint }, key, zonegroup.get_id(),
+                  s3.region, s3.host_style);
+
+  string target_storage_class = s3.target_storage_class;
+  RGWLCCloudTierCtx tier_ctx(cct, dpp, o, store, bucket->get_info(),
+			     this, conn, bucket_name, target_storage_class,
+			     true /* one target bucket per source bucket */, y);
+  tier_ctx.acl_mappings = s3.acl_mappings;
+  tier_ctx.multipart_min_part_size = s3.multipart_min_part_size;
+  tier_ctx.multipart_sync_threshold = s3.multipart_sync_threshold;
+  tier_ctx.storage_class = tier->get_storage_class();
+  tier_ctx.location_constraint = s3.location_constraint;
+  tier_ctx.decrypt = req.decrypt;
+  tier_ctx.extra_headers = req.headers;
+  tier_ctx.keep_key_name = true;
+  tier_ctx.create_target_bucket = req.create_bucket;
+  tier_ctx.version_target_bucket = req.create_bucket && req.versioned;
+  tier_ctx.force_upload = req.force;
+  tier_ctx.verify_etag = req.verify_etag;
+
+  ldpp_dout(dpp, 10) << "Copying object(" << o.key << ") to the cloud endpoint("
+      << s3.endpoint << ") bucket(" << bucket_name << ")" << dendl;
+
+  int ret = rgw_cloud_tier_copy_object(tier_ctx, cloud_targets, req.max_attempts);
+  if (ret < 0) {
+    ldpp_dout(dpp, 1) << "ERROR: failed to copy object(" << o.key
+        << ") to the cloud endpoint(" << s3.endpoint << ") ret=" << ret << dendl;
+    return ret;
+  }
+  req.uploaded = tier_ctx.uploaded;
+  req.superseded = tier_ctx.superseded;
+  req.multipart = tier_ctx.is_multipart_upload;
+  req.etag = tier_ctx.uploaded_etag;
+  return 0;
 }
 
 /*

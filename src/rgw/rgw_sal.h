@@ -34,6 +34,7 @@
 #include "driver/rados/rgw_datalog_notify.h"
 
 struct RGWBucketEnt;
+struct RGWZoneGroupPlacementTier;
 class RGWRESTMgr;
 class RGWLC;
 struct rgw_user_bucket;
@@ -59,6 +60,10 @@ using RGWBucketListNameFilter = std::function<bool (const std::string&)>;
 namespace rgw {
   class Aio;
   namespace IAM { struct Policy; }
+}
+
+namespace rgw::cloud_replication {
+  struct CopyRequest;
 }
 
 namespace rgw::restore {
@@ -1003,6 +1008,19 @@ class Bucket {
     /** Set the attributes in attrs, leaving any other existing attrs set, and
      * write them to the backing store; a merge operation */
     virtual int merge_and_store_attrs(const DoutPrefixProvider* dpp, Attrs& new_attrs, optional_yield y) = 0;
+    /** Read what cloud replication knows about this bucket: where the last
+     *  pass stopped and its numbers. Kept in the zone, never synced.
+     *  -ENOENT if nothing was stored */
+    virtual int read_cloud_replication_status(const DoutPrefixProvider* dpp,
+                                              optional_yield y,
+                                              bufferlist& bl) = 0;
+    /** Store it */
+    virtual int write_cloud_replication_status(const DoutPrefixProvider* dpp,
+                                               optional_yield y,
+                                               bufferlist& bl) = 0;
+    /** Remove it */
+    virtual int remove_cloud_replication_status(const DoutPrefixProvider* dpp,
+                                                optional_yield y) = 0;
     /** Try to refresh the cached bucket info from the backing store.  Used in
      * read-modify-update loop. */
     virtual int try_refresh_info(const DoutPrefixProvider* dpp, ceph::real_time* pmtime, optional_yield y) = 0;
@@ -1339,6 +1357,16 @@ class Object {
 			   std::set<std::string>& cloud_targets,
 			   CephContext* cct,
 			   bool update_object,
+			   const DoutPrefixProvider* dpp,
+			   optional_yield y) = 0;
+    /** Copy an object to a cloud-s3-replication tier. The object stays as it is;
+     *  the caller records the result on it. */
+    virtual int copy_to_cloud(Bucket* bucket,
+			   rgw::sal::PlacementTier* tier,
+			   rgw_bucket_dir_entry& o,
+			   rgw::cloud_replication::CopyRequest& req,
+			   std::set<std::string>& cloud_targets,
+			   CephContext* cct,
 			   const DoutPrefixProvider* dpp,
 			   optional_yield y) = 0;
     virtual int restore_obj_from_cloud(Bucket* bucket,
@@ -1864,6 +1892,8 @@ public:
   virtual const std::string& get_tier_type() = 0;
   /** Is the type of this tier cloud-s3/cloud-s3-glacier */
   virtual bool is_tier_type_s3() = 0;
+  /** The tier as the zonegroup stores it, or nullptr if the store has none */
+  virtual const RGWZoneGroupPlacementTier* get_zonegroup_tier() { return nullptr; }
   /** Get the storage class of this tier */
   virtual const std::string& get_storage_class() = 0;
   /** Should we retain the head object when transitioning */
@@ -1910,6 +1940,10 @@ public:
   virtual int get_zone_count() const = 0;
   /** Get the placement tier associated with the rule */
   virtual int get_placement_tier(const rgw_placement_rule& rule, std::unique_ptr<PlacementTier>* tier) = 0;
+  /** True if this zonegroup has enabled the zonegroup feature */
+  virtual bool supports(std::string_view feature) const { return false; }
+  /** True if the zone with this id is this zonegroup's master zone */
+  virtual bool is_master_zone(const std::string& zone_id) const { return true; }
   /** Get a zone by ID */
   virtual int get_zone_by_id(const std::string& id, std::unique_ptr<Zone>* zone) = 0;
   /** Get a zone by Name */

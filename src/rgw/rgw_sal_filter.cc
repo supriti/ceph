@@ -1157,6 +1157,19 @@ int FilterObject::transition_to_cloud(Bucket* bucket,
 				   o, cloud_targets, cct, update_object, dpp, y);
 }
 
+int FilterObject::copy_to_cloud(Bucket* bucket,
+				rgw::sal::PlacementTier* tier,
+				rgw_bucket_dir_entry& o,
+				rgw::cloud_replication::CopyRequest& req,
+				std::set<std::string>& cloud_targets,
+				CephContext* cct,
+				const DoutPrefixProvider* dpp,
+				optional_yield y)
+{
+  return next->copy_to_cloud(nextBucket(bucket), nextPlacementTier(tier),
+			     o, req, cloud_targets, cct, dpp, y);
+}
+
 int FilterObject::restore_obj_from_cloud(Bucket* bucket,
 		          rgw::sal::PlacementTier* tier,
 		          CephContext* cct,

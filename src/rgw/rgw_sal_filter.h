@@ -30,6 +30,7 @@ public:
 
   virtual const std::string& get_tier_type() override { return next->get_tier_type(); }
   virtual bool is_tier_type_s3() { return next->is_tier_type_s3(); }
+  virtual const RGWZoneGroupPlacementTier* get_zonegroup_tier() override { return next->get_zonegroup_tier(); }
   virtual const std::string& get_storage_class() override { return next->get_storage_class(); }
   virtual bool retain_head_object() override { return next->retain_head_object(); }
   virtual bool retain_current_version() override { return next->retain_current_version(); }
@@ -70,6 +71,10 @@ public:
   virtual int get_zone_count() const override
     { return next->get_zone_count(); }
   virtual int get_placement_tier(const rgw_placement_rule& rule, std::unique_ptr<PlacementTier>* tier) override;
+  virtual bool supports(std::string_view feature) const override
+    { return next->supports(feature); }
+  virtual bool is_master_zone(const std::string& zone_id) const override
+    { return next->is_master_zone(zone_id); }
   virtual int get_zone_by_id(const std::string& id, std::unique_ptr<Zone>* zone) override;
   virtual int get_zone_by_name(const std::string& name, std::unique_ptr<Zone>* zone) override;
   virtual int list_zones(std::list<std::string>& zone_ids) override
@@ -630,6 +635,20 @@ public:
 			  bool check_size_only = false) override;
   virtual int merge_and_store_attrs(const DoutPrefixProvider* dpp,
 				    Attrs& new_attrs, optional_yield y) override;
+  virtual int read_cloud_replication_status(const DoutPrefixProvider* dpp,
+                                            optional_yield y,
+                                            bufferlist& bl) override {
+    return next->read_cloud_replication_status(dpp, y, bl);
+  }
+  virtual int write_cloud_replication_status(const DoutPrefixProvider* dpp,
+                                             optional_yield y,
+                                             bufferlist& bl) override {
+    return next->write_cloud_replication_status(dpp, y, bl);
+  }
+  virtual int remove_cloud_replication_status(const DoutPrefixProvider* dpp,
+                                              optional_yield y) override {
+    return next->remove_cloud_replication_status(dpp, y);
+  }
   virtual int try_refresh_info(const DoutPrefixProvider* dpp,
 			       ceph::real_time* pmtime, optional_yield y) override;
   virtual int read_usage(const DoutPrefixProvider *dpp, uint64_t start_epoch,
@@ -858,6 +877,14 @@ public:
 				  bool update_object,
 				  const DoutPrefixProvider* dpp,
 				  optional_yield y) override;
+  virtual int copy_to_cloud(Bucket* bucket,
+			    rgw::sal::PlacementTier* tier,
+			    rgw_bucket_dir_entry& o,
+			    rgw::cloud_replication::CopyRequest& req,
+			    std::set<std::string>& cloud_targets,
+			    CephContext* cct,
+			    const DoutPrefixProvider* dpp,
+			    optional_yield y) override;
     virtual int restore_obj_from_cloud(Bucket* bucket,
 			   rgw::sal::PlacementTier* tier,
 			   CephContext* cct,
