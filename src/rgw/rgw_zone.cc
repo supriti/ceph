@@ -579,6 +579,10 @@ void RGWZoneGroupPlacementTier::decode_json(JSONObj *obj)
   if (is_tier_type_s3_glacier()) {
     JSONDecoder::decode_json("s3-glacier", s3_glacier, obj);
   }
+  if (is_tier_type_s3_replication()) {
+    JSONDecoder::decode_json("s3", t.s3, obj);
+    JSONDecoder::decode_json("s3-replication", s3_replication, obj);
+  }
 }
 
 void RGWZoneStorageClasses::dump(Formatter *f) const
@@ -653,6 +657,26 @@ void RGWZoneGroupPlacementTier::dump(Formatter *f) const
   if (is_tier_type_s3_glacier()) {
     encode_json("s3-glacier", s3_glacier, f);
   }
+  if (is_tier_type_s3_replication()) {
+    encode_json("s3", t.s3, f);
+    encode_json("s3-replication", s3_replication, f);
+  }
+}
+
+void RGWZoneGroupTierS3Replication::dump(Formatter *f) const
+{
+  encode_json("dest_encryption", dest_encryption, f);
+  encode_json("max_ops_per_sec", max_ops_per_sec, f);
+  encode_json("owner_credentials", owner_credentials, f);
+  encode_json("copy_zone", copy_zone, f);
+}
+
+void RGWZoneGroupTierS3Replication::decode_json(JSONObj *obj)
+{
+  JSONDecoder::decode_json("dest_encryption", dest_encryption, obj);
+  JSONDecoder::decode_json("max_ops_per_sec", max_ops_per_sec, obj);
+  JSONDecoder::decode_json("owner_credentials", owner_credentials, obj);
+  JSONDecoder::decode_json("copy_zone", copy_zone, obj);
 }
 
 void RGWZoneGroupPlacementTierS3::decode_json(JSONObj *obj)
@@ -2103,7 +2127,45 @@ int RGWZoneGroupPlacementTier::update_params(const JSONFormattable& config)
   if (is_tier_type_s3_glacier()) {
     r = s3_glacier.update_params(config);
   }
+
+  if (is_tier_type_s3_replication()) {
+    t.s3.update_params(config);
+    r = s3_replication.update_params(config);
+    /* a replication tier never shares one bucket between source buckets, and the
+     * name it gives a bucket has the tenant in it */
+    t.s3.target_by_bucket = true;
+    if (t.s3.target_by_bucket_prefix.empty()) {
+      t.s3.target_by_bucket_prefix =
+          "rgwx-${zonegroup}-${storage_class}-${tenant}-${bucket}";
+    }
+  }
   return r;
+}
+
+bool RGWZoneGroupPlacementTier::validate(std::string *err) const
+{
+  if (!is_tier_type_s3_replication()) {
+    return true;
+  }
+  if (retain_head_object || retain_current_version || allow_read_through) {
+    *err = "retain_head_object, retain_current_version and allow_read_through "
+           "do not apply to a cloud-s3-replication tier";
+    return false;
+  }
+  if (!t.s3.target_path.empty()) {
+    *err = "target_path does not apply to a cloud-s3-replication tier: every source "
+           "bucket gets a destination bucket of its own";
+    return false;
+  }
+  const auto& name = t.s3.target_by_bucket_prefix;
+  if (!s3_replication.owner_credentials &&
+      (name.find("${tenant}") == std::string::npos ||
+       name.find("${bucket}") == std::string::npos)) {
+    *err = "target_by_bucket_prefix of a cloud-s3-replication tier must contain "
+           "${tenant} and ${bucket}";
+    return false;
+  }
+  return true;
 }
 
 int RGWZoneGroupPlacementTier::clear_params(const JSONFormattable& config)
@@ -2132,6 +2194,16 @@ int RGWZoneGroupPlacementTier::clear_params(const JSONFormattable& config)
 
   if (is_tier_type_s3_glacier()) {
     s3_glacier.clear_params(config);
+  }
+
+  if (is_tier_type_s3_replication()) {
+    t.s3.clear_params(config);
+    s3_replication.clear_params(config);
+    t.s3.target_by_bucket = true;
+    if (t.s3.target_by_bucket_prefix.empty()) {
+      t.s3.target_by_bucket_prefix =
+          "rgwx-${zonegroup}-${storage_class}-${tenant}-${bucket}";
+    }
   }
 
   return 0;
@@ -2295,6 +2367,43 @@ int RGWZoneGroupTierS3Glacier::update_params(const JSONFormattable& config)
     } else {
       glacier_restore_tier_type = Standard;
     }
+  }
+  return 0;
+}
+
+int RGWZoneGroupTierS3Replication::update_params(const JSONFormattable& config)
+{
+  if (config.exists("dest_encryption")) {
+    dest_encryption = config["dest_encryption"];
+  }
+  if (config.exists("max_ops_per_sec")) {
+    if (conf_to_uint64(config, "max_ops_per_sec", &max_ops_per_sec) < 0) {
+      return -EINVAL;
+    }
+  }
+  if (config.exists("owner_credentials")) {
+    string s = config["owner_credentials"];
+    owner_credentials = (s == "true");
+  }
+  if (config.exists("copy_zone")) {
+    copy_zone = config["copy_zone"];
+  }
+  return 0;
+}
+
+int RGWZoneGroupTierS3Replication::clear_params(const JSONFormattable& config)
+{
+  if (config.exists("dest_encryption")) {
+    dest_encryption = "AES256";
+  }
+  if (config.exists("max_ops_per_sec")) {
+    max_ops_per_sec = 0;
+  }
+  if (config.exists("owner_credentials")) {
+    owner_credentials = false;
+  }
+  if (config.exists("copy_zone")) {
+    copy_zone.clear();
   }
   return 0;
 }

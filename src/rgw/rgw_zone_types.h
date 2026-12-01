@@ -602,12 +602,63 @@ struct RGWZoneGroupTierS3Glacier {
 WRITE_CLASS_ENCODER(RGWZoneGroupTierS3Glacier)
 
 
+/* Settings of a cloud-s3-replication tier: objects are copied to the endpoint and
+ * stay in the zone. */
+struct RGWZoneGroupTierS3Replication {
+  /* what every upload asks the endpoint to encrypt with: "AES256", "none",
+   * or the id of a KMS key at the endpoint */
+  std::string dest_encryption = "AES256";
+  /* ceiling of object copies started per second by one RGW. 0: none */
+  uint64_t max_ops_per_sec = 0;
+  /* false: the copy goes into the account of the tier's key, one bucket per
+   * source bucket. true: each bucket owner names a bucket of their own and
+   * RGW reads the owner's key from the secret store */
+  bool owner_credentials = false;
+  /* with several zones, the one that copies. empty: the zonegroup's master */
+  std::string copy_zone;
+
+  int update_params(const JSONFormattable& config);
+  int clear_params(const JSONFormattable& config);
+
+  void encode(bufferlist& bl) const {
+    ENCODE_START(1, 1, bl);
+    encode(dest_encryption, bl);
+    encode(max_ops_per_sec, bl);
+    encode(owner_credentials, bl);
+    encode(copy_zone, bl);
+    ENCODE_FINISH(bl);
+  }
+
+  void decode(bufferlist::const_iterator& bl) {
+    DECODE_START(1, bl);
+    decode(dest_encryption, bl);
+    decode(max_ops_per_sec, bl);
+    decode(owner_credentials, bl);
+    decode(copy_zone, bl);
+    DECODE_FINISH(bl);
+  }
+  void dump(Formatter *f) const;
+  void decode_json(JSONObj *obj);
+  static std::list<RGWZoneGroupTierS3Replication> generate_test_instances() {
+    std::list<RGWZoneGroupTierS3Replication> o;
+    o.emplace_back();
+    o.emplace_back();
+    o.back().dest_encryption = "none";
+    o.back().max_ops_per_sec = 100;
+    o.back().owner_credentials = true;
+    o.back().copy_zone = "zone1";
+    return o;
+  }
+};
+WRITE_CLASS_ENCODER(RGWZoneGroupTierS3Replication)
+
 struct RGWTierType {
   static constexpr const char* CLOUD_S3 = "cloud-s3";
   static constexpr const char* CLOUD_S3_GLACIER = "cloud-s3-glacier";
- 
+  static constexpr const char* CLOUD_S3_REPLICATION = "cloud-s3-replication";
+
   static bool is_tier_type_supported(const std::string& t) {
-    return ((t == CLOUD_S3) || (t == CLOUD_S3_GLACIER));
+    return ((t == CLOUD_S3) || (t == CLOUD_S3_GLACIER) || (t == CLOUD_S3_REPLICATION));
   }
 };
 
@@ -628,12 +679,15 @@ struct RGWZoneGroupPlacementTier {
   std::string restore_storage_class = RGW_STORAGE_CLASS_STANDARD;
 
   RGWZoneGroupTierS3Glacier s3_glacier;
+  RGWZoneGroupTierS3Replication s3_replication;
 
   int update_params(const JSONFormattable& config);
   int clear_params(const JSONFormattable& config);
+  /* false, with the reason in err, if the settings cannot be used */
+  bool validate(std::string *err) const;
 
   void encode(bufferlist& bl) const {
-    ENCODE_START(5, 1, bl);
+    ENCODE_START(6, 1, bl);
     encode(tier_type, bl);
     encode(storage_class, bl);
     encode(retain_head_object, bl);
@@ -647,11 +701,18 @@ struct RGWZoneGroupPlacementTier {
       encode(s3_glacier, bl);
     }
     encode(retain_current_version, bl);
+    /* a cloud-s3-replication tier keeps all its settings here at the end. an RGW
+     * that does not know the type reads the fields above, which have the same
+     * layout as for a tier without S3 settings, and skips the rest */
+    if (is_tier_type_s3_replication()) {
+      encode(t.s3, bl);
+      encode(s3_replication, bl);
+    }
     ENCODE_FINISH(bl);
   }
 
   void decode(bufferlist::const_iterator& bl) {
-    DECODE_START(5, bl);
+    DECODE_START(6, bl);
     decode(tier_type, bl);
     decode(storage_class, bl);
     decode(retain_head_object, bl);
@@ -681,12 +742,22 @@ struct RGWZoneGroupPlacementTier {
     if (struct_v >= 5) {
       decode(retain_current_version, bl);
     }
+    if (struct_v >= 6 && is_tier_type_s3_replication()) {
+      decode(t.s3, bl);
+      decode(s3_replication, bl);
+    }
     DECODE_FINISH(bl);
   }
 
+  /* a tier that objects are moved to. false for cloud-s3-replication on purpose:
+   * nothing that handles a moved object may take a copied one for it */
   bool is_tier_type_s3() const {
     return (tier_type ==  RGWTierType::CLOUD_S3 ||
             tier_type == RGWTierType::CLOUD_S3_GLACIER);
+  }
+
+  bool is_tier_type_s3_replication() const {
+    return (tier_type == RGWTierType::CLOUD_S3_REPLICATION);
   }
 
   bool is_tier_type_s3_glacier() const {
@@ -705,6 +776,12 @@ struct RGWZoneGroupPlacementTier {
     o.back().restore_storage_class = RGW_STORAGE_CLASS_STANDARD;
     o.back().s3_glacier.glacier_restore_days = 2;
     o.back().s3_glacier.glacier_restore_tier_type = GlacierRestoreTierType::Expedited;
+    o.emplace_back();
+    o.back().tier_type = RGWTierType::CLOUD_S3_REPLICATION;
+    o.back().storage_class = "COPY";
+    o.back().t.s3.endpoint = "https://s3.example.com";
+    o.back().t.s3.target_by_bucket = true;
+    o.back().s3_replication.max_ops_per_sec = 50;
     return o;
   }
 };

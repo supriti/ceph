@@ -6001,6 +6001,16 @@ int main(int argc, const char **argv)
         if (RGWTierType::is_tier_type_supported(tier_type)) {
           /* we support only cloud-s3 & cloud-s3-glacier tier-type for now.
            * Once set cant be reset. */
+          if (tier_type == RGWTierType::CLOUD_S3_REPLICATION &&
+              !zonegroup.supports(rgw::zone_features::cloud_replication)) {
+            cerr << "ERROR: a cloud-s3-replication tier needs the zonegroup feature '"
+                 << rgw::zone_features::cloud_replication
+                 << "'. An RGW that does not know this tier type must not "
+                    "serve the zonegroup. Enable it with: zonegroup modify "
+                    "--enable-feature=" << rgw::zone_features::cloud_replication
+                 << std::endl;
+            return EINVAL;
+          }
           tier_class = true;
           pt->tier_type = tier_type;
           pt->storage_class = storage_class;
@@ -6038,6 +6048,16 @@ int main(int argc, const char **argv)
           if (r < 0) {
             cerr << "ERROR: failed to update tier_config options"<< std::endl;
           }
+        }
+
+        if (pt->is_tier_type_s3_replication() && tier_config_add.empty() &&
+            tier_config_rm.empty()) {
+          // set the naming a replication tier always uses
+          pt->update_params(JSONFormattable{});
+        }
+        if (std::string err; !pt->validate(&err)) {
+          cerr << "ERROR: " << err << std::endl;
+          return EINVAL;
         }
 
         target.tier_targets.emplace(std::make_pair(storage_class, *pt));
