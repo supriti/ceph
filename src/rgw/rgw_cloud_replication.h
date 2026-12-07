@@ -9,19 +9,30 @@
  * the destination arn:aws:rgwreplication:::<tier>, or, for a tier with
  * owner_credentials, arn:aws:rgwreplication:::<tier>/<bucket>.
  *
- * A lifecycle pass goes through the bucket, uploads every object that has no
- * copy yet with the transfer that cloud transition uses, leaves the object in
- * the zone, and records the result on the object. Deletes are not sent.
+ * An object is uploaded with the transfer that cloud transition uses. The
+ * object stays in the zone, and the result is recorded on the object. Deletes
+ * are not sent.
+ *
+ * Two paths copy, and both end in the same code:
+ * - The lifecycle pass (process_bucket) goes through the bucket and uploads
+ *   every object that has no copy yet. It lists every key, but reads only
+ *   the objects written since the last pass that ended clean.
+ * - The queue (rgw_cloud_replication_queue.h): a write puts the object's key
+ *   on a queue, and a worker copies that key soon after (process_key). A key
+ *   that the worker could not copy is tried again a few times, and then left
+ *   to the next lifecycle pass.
  */
 
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <optional>
 #include <set>
 #include <string>
+#include <vector>
 
 #include <boost/asio/spawn.hpp>
 
@@ -81,6 +92,8 @@ struct Rule {
 };
 WRITE_CLASS_ENCODER(Rule)
 
+/* only COMPLETED and FAILED are stored on an object. PENDING is the answer
+ * for an object without a current result; see status_header() */
 enum class Status : uint8_t {
   PENDING = 0,
   COMPLETED = 1,
@@ -155,8 +168,26 @@ struct BucketStatus {
   uint64_t copied_objects = 0;
   uint64_t copied_bytes = 0;
 
+  /* A pass does not read every object every time. When a pass has reached
+   * the end and every object it looked at had a result, the objects written
+   * before that pass began need no second look: they are left out by the
+   * write time in the listing, without a read of the object. See
+   * whole_walk_needed() for when a pass looks at everything all the same. */
+  ceph::real_time skip_before;      // older objects have a result. zero: none
+  std::string skip_prefix;          // the rule's prefix skip_before holds for
+  uint64_t failed_base = 0;         // FAILED objects older than skip_before
+  ceph::real_time last_whole_walk;  // when a pass that left nothing out ended
+
+  /* about the pass that is running, or ran last */
+  ceph::real_time pass_started;     // when it began at the first key
+  std::string pass_prefix;          // the rule's prefix it began with
+  bool pass_whole = true;           // it leaves nothing out
+  bool pass_unsure = false;         // it met a key that another worker had
+  uint64_t pass_failed_old = 0;     // FAILED it saw that the next pass skips
+  uint64_t skipped = 0;             // left out by write time
+
   void encode(bufferlist& bl) const {
-    ENCODE_START(1, 1, bl);
+    ENCODE_START(2, 1, bl);
     encode(generation, bl);
     encode(state, bl);
     encode(reason, bl);
@@ -171,10 +202,20 @@ struct BucketStatus {
     encode(oldest_pending, bl);
     encode(copied_objects, bl);
     encode(copied_bytes, bl);
+    encode(skip_before, bl);
+    encode(skip_prefix, bl);
+    encode(failed_base, bl);
+    encode(last_whole_walk, bl);
+    encode(pass_started, bl);
+    encode(pass_prefix, bl);
+    encode(pass_whole, bl);
+    encode(pass_unsure, bl);
+    encode(pass_failed_old, bl);
+    encode(skipped, bl);
     ENCODE_FINISH(bl);
   }
   void decode(bufferlist::const_iterator& bl) {
-    DECODE_START(1, bl);
+    DECODE_START(2, bl);
     decode(generation, bl);
     decode(state, bl);
     decode(reason, bl);
@@ -189,11 +230,59 @@ struct BucketStatus {
     decode(oldest_pending, bl);
     decode(copied_objects, bl);
     decode(copied_bytes, bl);
+    if (struct_v >= 2) {
+      decode(skip_before, bl);
+      decode(skip_prefix, bl);
+      decode(failed_base, bl);
+      decode(last_whole_walk, bl);
+      decode(pass_started, bl);
+      decode(pass_prefix, bl);
+      decode(pass_whole, bl);
+      decode(pass_unsure, bl);
+      decode(pass_failed_old, bl);
+      decode(skipped, bl);
+    }
     DECODE_FINISH(bl);
   }
   void dump(ceph::Formatter* f) const;
 };
 WRITE_CLASS_ENCODER(BucketStatus)
+
+// ---- which objects a pass looks at
+
+/* skip_before lies this far before the start of the pass it comes from. A
+ * write gets its time from the clock of the RGW that takes it, and reaches
+ * the listing a moment later; the margin covers both */
+inline constexpr auto skip_margin = std::chrono::hours(1);
+
+/// true if a pass that begins now has to look at every object. it has to
+/// - when leaving out is switched off (interval_secs 0),
+/// - with more than one zone: an object that multisite sync brings in keeps
+///   the write time of its source zone, which can lie before skip_before,
+/// - when no pass has ended clean yet under this rule and this prefix,
+/// - when the last pass that looked at everything is interval_secs ago. that
+///   pass finds what the write time does not show, and counts FAILED anew
+bool whole_walk_needed(const BucketStatus& st, const Rule& rule,
+                       bool single_zone, uint64_t interval_secs,
+                       const ceph::real_time& now);
+
+/// start a pass at the first key: note when, and what it leaves out
+void begin_walk(BucketStatus& st, const Rule& rule, bool single_zone,
+                uint64_t interval_secs, const ceph::real_time& now);
+
+/// a pass has reached the end. pending: objects it saw without a copy and
+/// could not copy; oldest_pending: the write time of the oldest of them.
+/// unsure: it met a key that another worker was copying. failed_old: FAILED
+/// objects it counted that were written before pass_started - skip_margin.
+/// moves skip_before forward if every object had a result, and takes it away
+/// if an object older than skip_before turned out to have none
+void finish_walk(BucketStatus& st, const ceph::real_time& now,
+                 uint64_t pending, const ceph::real_time& oldest_pending,
+                 bool unsure, uint64_t failed_old);
+
+/// true if every listed version of a key was written before t
+bool all_older(const std::vector<rgw_bucket_dir_entry>& versions,
+               const ceph::real_time& t);
 
 /// one upload, as the store's copy_to_cloud() takes it
 struct CopyRequest {
@@ -265,7 +354,8 @@ int process_bucket(const DoutPrefixProvider* dpp, rgw::sal::Driver* driver,
                    boost::asio::yield_context yield);
 
 /// bring the copy of one key up to date now. used by the queue worker.
-/// 0: nothing left to do for this key. negative: try again later
+/// 0: nothing left to do for this key. negative: not copied. the worker
+/// tries the key again later, a limited number of times
 int process_key(const DoutPrefixProvider* dpp, rgw::sal::Driver* driver,
                 rgw::sal::Bucket* bucket, const std::string& name,
                 std::set<std::string>& cloud_targets, optional_yield y);

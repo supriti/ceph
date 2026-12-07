@@ -655,6 +655,21 @@ options:
   min: 1
   services:
   - rgw
+- name: rgw_cloud_replication_whole_walk_interval
+  type: uint
+  level: advanced
+  desc: Longest time, in seconds, between two cloud replication passes that
+    read every object of a bucket
+  long_desc: A pass lists every key of the bucket. It reads only the objects
+    written since the last pass that found a result on every object, and
+    leaves the older ones out by the write time in the listing. After this
+    time a pass reads every object again. That pass finds an object whose
+    write time does not show that it is new, and counts the failed objects
+    anew. 0 means that every pass reads every object. With more than one zone
+    every pass reads every object, whatever this says.
+  default: 604800
+  services:
+  - rgw
 - name: rgw_cloud_replication_max_pass_secs
   type: uint
   level: advanced
@@ -760,6 +775,31 @@ options:
   level: advanced
   desc: Object copies in flight in the cloud replication queue worker
   default: 8
+  min: 1
+  services:
+  - rgw
+- name: rgw_cloud_replication_queue_max_tries
+  type: uint
+  level: advanced
+  desc: Tries of the cloud replication queue worker for one object
+  long_desc: An object that the worker could not copy is tried again later.
+    After this many tries its queue entry is dropped, and the lifecycle pass
+    copies the object. 1 means that the worker does not try again.
+  default: 5
+  min: 1
+  services:
+  - rgw
+  see_also:
+  - rgw_cloud_replication_queue_retry_secs
+- name: rgw_cloud_replication_queue_retry_secs
+  type: uint
+  level: advanced
+  desc: Wait of the cloud replication queue worker before it tries an object
+    again
+  long_desc: The wait after the first failed try, in seconds. It doubles with
+    every further try. With the defaults an object is tried after 30, 60, 120
+    and 240 seconds.
+  default: 30
   min: 1
   services:
   - rgw
