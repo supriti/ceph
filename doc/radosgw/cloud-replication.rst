@@ -32,6 +32,16 @@ The write does not wait for the queue. The queue is a hint only: whatever it
 misses, the next lifecycle run copies. See
 :confval:`rgw_cloud_replication_queue`.
 
+An object that the worker could not copy is tried again. Its queue entry is
+written at the end of the queue, and the worker leaves it alone for
+:confval:`rgw_cloud_replication_queue_retry_secs`. The wait doubles with every
+try. After :confval:`rgw_cloud_replication_queue_max_tries` the entry is
+dropped, and the next lifecycle run copies the object.
+
+The queue has 16 parts, and one gateway works on a part at a time. The gateway
+holds the lock of the part for as long as it copies, and renews it while the
+copies run. If it loses the lock, its copies from that part are cancelled.
+
 Copying runs on the gateways that run lifecycle threads
 (:confval:`rgw_enable_lc_threads`). Only those need a route to the remote
 service.
@@ -170,6 +180,24 @@ shows the rule and what the last pass over the bucket found: whether the
 bucket is ``active`` or ``paused`` and why, where an unfinished pass stopped,
 and how many objects it scanned, copied, left pending and found ``FAILED``.
 
+A pass lists every key of the bucket, but it does not read every object every
+time. When a pass has reached the end and every object it looked at had a
+result, the objects written before that pass began are not read again: later
+passes leave them out by the write time in the listing. ``skipped`` counts
+them, and ``skip_before`` is the write time before which objects are left out.
+A pass reads every object again
+
+* after :confval:`rgw_cloud_replication_whole_walk_interval`, a week by
+  default,
+* when the rule's prefix was widened, the destination was changed, or a
+  resync was asked for,
+* when an older object turned out to have no copy,
+* always, if the zonegroup has more than one zone. An object that multisite
+  sync brings in keeps the write time of the zone it was written in.
+
+Between two passes that read everything, ``failed`` can count an object that
+was deleted or replaced in the meantime.
+
 An object is marked ``FAILED`` only when it cannot be copied as it is, for
 example an SSE-C object, which the gateway cannot read. While the remote
 service is at fault nothing is marked ``FAILED``: after
@@ -215,9 +243,12 @@ Configuration
 .. confval:: rgw_cloud_replication_max_consecutive_errors
 .. confval:: rgw_cloud_replication_checkpoint_objects
 .. confval:: rgw_cloud_replication_max_pass_secs
+.. confval:: rgw_cloud_replication_whole_walk_interval
 .. confval:: rgw_cloud_replication_queue
 .. confval:: rgw_cloud_replication_queue_workers
 .. confval:: rgw_cloud_replication_queue_interval_ms
+.. confval:: rgw_cloud_replication_queue_max_tries
+.. confval:: rgw_cloud_replication_queue_retry_secs
 .. confval:: rgw_cloud_replication_vault_addr
 .. confval:: rgw_cloud_replication_vault_auth
 .. confval:: rgw_cloud_replication_vault_token_file
@@ -235,5 +266,6 @@ Limits
 * Compressed objects are not copied; they are marked ``FAILED``.
 * A change of an object's tags or ACL alone is not sent.
 * Bucket notifications and usage logs do not record the copies.
-* While the remote service fails, queue entries of the bucket are dropped;
-  those objects are copied by the next lifecycle run.
+* While the remote service fails for longer than the tries of the queue
+  worker, queue entries of the bucket are dropped; those objects are copied
+  by the next lifecycle run.

@@ -11,9 +11,19 @@
  * instead of after the next pass.
  *
  * The queue is a hint and nothing more. An entry only says "look at this
- * key". If one is lost, or dropped because the destination is in trouble,
- * the lifecycle pass still finds the object. A failed push never fails a
- * write.
+ * key". If one is lost, the lifecycle pass still finds the object. A failed
+ * push never fails a write.
+ *
+ * A key that could not be copied is tried again: its entry is written at the
+ * end of its queue with one more try counted and a time to wait, which
+ * doubles with every try. After rgw_cloud_replication_queue_max_tries the
+ * entry is dropped, and the lifecycle pass copies the object.
+ *
+ * One RGW works on a queue at a time. It holds the queue's lock as a lease
+ * (common/async/lease.h): the lock is renewed while the copies run, and the
+ * copies are cancelled when it is lost. The trim does not assert the lock:
+ * the lock is on an object of its own, and the queue's trim writes to the
+ * queue's part objects.
  */
 
 #pragma once

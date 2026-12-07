@@ -95,6 +95,72 @@ void BucketStatus::dump(Formatter* f) const
   f->dump_unsigned("pending", pending);
   f->dump_unsigned("failed", failed);
   f->dump_stream("oldest_pending") << oldest_pending;
+  f->dump_bool("whole_walk", pass_whole);
+  f->dump_unsigned("skipped", skipped);
+  f->dump_stream("skip_before") << skip_before;
+  f->dump_stream("last_whole_walk") << last_whole_walk;
+}
+
+bool whole_walk_needed(const BucketStatus& st, const Rule& rule,
+                       bool single_zone, uint64_t interval_secs,
+                       const ceph::real_time& now)
+{
+  if (interval_secs == 0 || !single_zone) {
+    return true;
+  }
+  if (st.skip_before == ceph::real_time{} ||
+      rule.prefix.compare(0, st.skip_prefix.size(), st.skip_prefix) != 0) {
+    return true;   // nothing is known, or not about all that the rule covers
+  }
+  return st.last_whole_walk == ceph::real_time{} ||
+         now - st.last_whole_walk >= std::chrono::seconds(interval_secs);
+}
+
+void begin_walk(BucketStatus& st, const Rule& rule, bool single_zone,
+                uint64_t interval_secs, const ceph::real_time& now)
+{
+  st.pass_whole = whole_walk_needed(st, rule, single_zone, interval_secs, now);
+  st.pass_started = now;
+  st.pass_prefix = rule.prefix;
+  st.pass_unsure = false;
+  st.pass_failed_old = 0;
+  st.skipped = 0;
+}
+
+void finish_walk(BucketStatus& st, const ceph::real_time& now,
+                 uint64_t pending, const ceph::real_time& oldest_pending,
+                 bool unsure, uint64_t failed_old)
+{
+  if (pending == 0 && !unsure) {
+    // every object the pass looked at has a result, and so have those it
+    // left out
+    st.failed_base = (st.pass_whole ? 0 : st.failed_base) + failed_old;
+    st.skip_before = st.pass_started - skip_margin;
+    st.skip_prefix = st.pass_prefix;
+    if (st.pass_whole) {
+      st.last_whole_walk = now;
+    }
+    return;
+  }
+  /* something is left to do. skip_before stays, so the next pass looks at
+   * the same objects again and at the newer ones. but if an object older
+   * than skip_before has no result, skip_before said too much */
+  if (pending && oldest_pending < st.skip_before) {
+    st.skip_before = ceph::real_time{};
+    st.skip_prefix.clear();
+    st.failed_base = 0;
+  }
+}
+
+bool all_older(const std::vector<rgw_bucket_dir_entry>& versions,
+               const ceph::real_time& t)
+{
+  for (const auto& v : versions) {
+    if (!(v.meta.mtime < t)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 namespace {
@@ -601,6 +667,14 @@ struct Tally {
   std::string last_error;
   bool dest_fault = false;
 
+  /* for a pass that leaves old objects out; see BucketStatus. all zero for
+   * a pass that looks at everything, and for one key from the queue */
+  ceph::real_time skip_before;   // FAILED before this is in failed already
+  ceph::real_time old_before;    // what the next pass may leave out
+  uint64_t failed_old = 0;       // FAILED counted here, written before old_before
+  uint64_t skipped = 0;
+  bool unsure = false;           // a key was with another worker
+
   void add_pending(const rgw_bucket_dir_entry& e) {
     ++pending;
     if (oldest_pending == ceph::real_time{} || e.meta.mtime < oldest_pending) {
@@ -618,7 +692,13 @@ struct Tally {
         errors_in_a_row = 0;
         break;
       case Outcome::Failed:
+        if (e.meta.mtime < skip_before) {
+          break;   // an old version next to a new one; counted before
+        }
         ++failed;
+        if (e.meta.mtime < old_before) {
+          ++failed_old;
+        }
         break;
       case Outcome::Error:
         add_pending(e);
@@ -673,6 +753,9 @@ void copy_key(const DoutPrefixProvider* dpp, rgw::sal::Driver* driver,
   if (!guard.mine) {
     ldpp_dout(dpp, 20) << "cloud replication: " << bucket->get_name() << "/"
         << versions.front().key.name << " is being copied already" << dendl;
+    // how that ends is not known here: the pass cannot say that every
+    // object has a result
+    tally.unsure = true;
     return;
   }
   /* once one version had to be sent, every newer one is sent after it, also
@@ -1006,6 +1089,13 @@ int process_bucket(const DoutPrefixProvider* dpp, rgw::sal::Driver* driver,
     st = BucketStatus{};
     st.generation = rule.generation;
   }
+  if (st.in_progress && (st.pass_prefix != rule.prefix ||
+                         st.pass_started == ceph::real_time{})) {
+    /* the rule covers other keys than when this pass began, or the pass was
+     * begun by code that did not note its start: begin again, so that what
+     * the pass says at its end holds for all that the rule covers */
+    st.in_progress = false;
+  }
   const auto started = ceph::real_clock::now();
   const auto started_mono = ceph::mono_clock::now();
 
@@ -1039,8 +1129,32 @@ int process_bucket(const DoutPrefixProvider* dpp, rgw::sal::Driver* driver,
   params.list_versions = bucket->versioned();
   // in order: the versions of a key come together, and a position can be kept
   params.allow_unordered = false;
+  if (!st.in_progress) {
+    begin_walk(st, rule,
+               driver->get_zone()->get_zonegroup().get_zone_count() == 1,
+               cct->_conf.get_val<uint64_t>("rgw_cloud_replication_whole_walk_interval"),
+               started);
+    if (!st.pass_whole) {
+      tally.failed = st.failed_base;
+    }
+  }
+  if (!st.pass_whole) {
+    tally.skip_before = st.skip_before;
+  }
+  tally.old_before = st.pass_started - skip_margin;
+  if (st.pass_whole) {
+    ldpp_dout(dpp, 10) << "cloud replication: bucket " << bucket->get_name()
+        << ": the pass reads every object" << dendl;
+  } else {
+    ldpp_dout(dpp, 10) << "cloud replication: bucket " << bucket->get_name()
+        << ": the pass leaves out objects written before " << st.skip_before
+        << dendl;
+  }
   if (st.in_progress) {
     params.marker = rgw_obj_key(st.marker_name);
+    tally.failed_old = st.pass_failed_old;
+    tally.skipped = st.skipped;
+    tally.unsure = st.pass_unsure;
     tally.scanned = st.scanned;
     tally.copied_objects = st.copied_objects;
     tally.copied_bytes = st.copied_bytes;
@@ -1070,6 +1184,9 @@ int process_bucket(const DoutPrefixProvider* dpp, rgw::sal::Driver* driver,
     st.pending = tally.pending;
     st.failed = tally.failed;
     st.oldest_pending = tally.oldest_pending;
+    st.pass_failed_old = tally.failed_old;
+    st.skipped = tally.skipped;
+    st.pass_unsure = tally.unsure;
     store_status(dpp, bucket, st, yield);
   };
 
@@ -1092,6 +1209,13 @@ int process_bucket(const DoutPrefixProvider* dpp, rgw::sal::Driver* driver,
     }
     last_spawned = group.front().key.name;
     tally.scanned += group.size();
+    if (tally.skip_before != ceph::real_time{} &&
+        all_older(group, tally.skip_before)) {
+      // has a result since an earlier pass. no read of the object
+      tally.skipped += group.size();
+      group.clear();
+      return;
+    }
     workpool.spawn([&, versions = std::move(group)]
                    (boost::asio::yield_context y) {
       copy_key(dpp, driver, bucket, rule, dest, versions, cloud_targets, tally, y);
@@ -1198,6 +1322,8 @@ int process_bucket(const DoutPrefixProvider* dpp, rgw::sal::Driver* driver,
   }
 
   st.last_full_pass = ceph::real_clock::now();
+  finish_walk(st, st.last_full_pass, tally.pending, tally.oldest_pending,
+              tally.unsure, tally.failed_old);
   save(false, {});
   if (perf) {
     perf->set(l_rgw_lc_per_bucket_cloud_repl_pending, tally.pending);
@@ -1208,6 +1334,7 @@ int process_bucket(const DoutPrefixProvider* dpp, rgw::sal::Driver* driver,
   }
   ldpp_dout(dpp, 5) << "cloud replication: bucket " << bucket->get_name()
       << " pass done: scanned=" << tally.scanned
+      << " skipped=" << tally.skipped
       << " copied=" << tally.copied_objects
       << " bytes=" << tally.copied_bytes
       << " pending=" << tally.pending
