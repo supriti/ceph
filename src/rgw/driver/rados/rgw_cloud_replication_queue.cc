@@ -141,8 +141,6 @@ class Manager {
   /* only the worker thread touches these */
   std::set<std::string> cloud_targets;
   std::map<std::string, ceph::mono_time> bad_dest;   // bucket id -> until
-  /* a queue that holds only entries that wait is not visited before this */
-  std::array<ceph::real_time, num_shards> wait_until{};
 
   int open_pool(const DoutPrefixProvider* dpp) {
     std::lock_guard l{open_lock};
@@ -347,7 +345,6 @@ class Manager {
       const auto now = ceph::real_clock::now();
       const auto mono = ceph::mono_clock::now();
       size_t due = 0;
-      ceph::real_time first_retry = ceph::real_time::max();
       for (auto& [k, w] : keys) {
         if (auto bad = bad_dest.find(k.first); bad != bad_dest.end()) {
           if (bad->second > mono) {
@@ -361,7 +358,6 @@ class Manager {
         }
         if (w.retry_at > now) {
           w.waits = true;
-          first_retry = std::min(first_retry, w.retry_at);
         } else {
           ++due;
         }
@@ -372,12 +368,9 @@ class Manager {
       // a page of nothing but unreadable entries has no keys, and is trimmed
       if (due == 0 && !keys.empty()) {
         if (!more || rotated >= max_rotate) {
-          if (!more) {
-            /* the whole queue waits. look again when the first entry is
-             * due, but not much later than a new entry may need: it would
-             * sit behind these */
-            wait_until[shard] = std::min(first_retry, now + retry_base);
-          }
+          /* everything here waits. the queue is looked at again with the
+           * next round: a new entry can arrive behind these at any time,
+           * from any RGW, and must not wait for them */
           break;
         }
         // entries behind this page may be due: move the page to the end
@@ -531,9 +524,6 @@ class Manager {
     while (!is_stopping()) {
       uint64_t handled = 0;
       for (int shard = 0; shard < num_shards && !is_stopping(); ++shard) {
-        if (wait_until[shard] > ceph::real_clock::now()) {
-          continue;   // only entries that wait
-        }
         /* a coroutine, so that copies can run side by side and the lock is
          * renewed while they run. nothing in it may block this thread for
          * long: the renewal runs on the same thread */
