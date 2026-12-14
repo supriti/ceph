@@ -548,9 +548,25 @@ static bool send_decompressed(const rgw::sal::Attrs& attrs) {
          !attrs.count(RGW_ATTR_CRYPT_MODE);
 }
 
-static uint64_t transfer_size(rgw::sal::Object* obj) {
-  return send_decompressed(obj->get_attrs()) ? obj->get_accounted_size()
-                                             : obj->get_size();
+/* The number of bytes the transfer sends. With decrypt, an object in an AEAD
+ * mode (GCM) is stored longer than its plain data, by one tag per chunk. */
+static uint64_t transfer_size(const DoutPrefixProvider* dpp,
+                              rgw::sal::Object* obj, bool decrypt) {
+  const rgw::sal::Attrs& attrs = obj->get_attrs();
+  if (decrypt) {
+    uint64_t plain = 0;
+    /* the stored original size is the size before compression, and the
+     * decrypt path does not decompress */
+    if (!attrs.count(RGW_ATTR_COMPRESSION) &&
+        rgw_get_aead_original_size(dpp, attrs, &plain)) {
+      return plain;
+    }
+    if (rgw_get_aead_decrypted_size(dpp, attrs, obj->get_size(), &plain)) {
+      return plain;
+    }
+  }
+  return send_decompressed(attrs) ? obj->get_accounted_size()
+                                  : obj->get_size();
 }
 
 class RGWLCStreamSink : public RGWGetObj_Filter {
@@ -694,7 +710,7 @@ int RGWLCStreamRead::init() {
   }
 
   attrs = obj->get_attrs();
-  obj_size = transfer_size(obj);
+  obj_size = transfer_size(dpp, obj, decrypt);
 
   ret = init_rest_obj();
   if (ret < 0) {
@@ -794,11 +810,6 @@ int RGWLCStreamRead::read(off_t ofs, off_t end, RGWGetDataCB *out_cb) {
     filter.fixup_range(ofs, end);
     return read_op->iterate(dpp, ofs, end, &filter, y);
   }
-  if (crypt->get_block_size() != crypt->get_encrypted_block_size()) {
-    /* a mode where stored and plain sizes differ; not handled here */
-    return -ENOTSUP;
-  }
-
   std::vector<uint64_t> parts_len;
   if (auto i = attrs.find(RGW_ATTR_CRYPT_PARTS); i != attrs.end()) {
     try {
@@ -815,9 +826,28 @@ int RGWLCStreamRead::read(off_t ofs, off_t end, RGWGetDataCB *out_cb) {
     }
   }
 
+  /* An AEAD mode (GCM) derives the key of each part from its part number
+   * and salt, and the filter needs the stored size to turn the plain range
+   * into the stored one. */
+  const bool aead = crypt->get_block_size() != crypt->get_encrypted_block_size();
+  std::vector<std::pair<uint32_t, std::string>> part_keys;
+  if (aead) {
+    if (auto i = attrs.find(RGW_ATTR_CRYPT_PART_NUMS); i != attrs.end()) {
+      try {
+        auto p = i->second.cbegin();
+        using ceph::decode;
+        decode(part_keys, p);
+      } catch (const buffer::error&) {
+        return -EIO;
+      }
+    }
+  }
+
   LCStreamReadSink sink(out_cb);
   RGWGetObj_BlockDecrypt filter(dpp, cct, &sink, std::move(crypt),
-                                std::move(parts_len), y);
+                                std::move(parts_len), std::move(part_keys),
+                                aead ? static_cast<off_t>(obj->get_size()) : 0,
+                                false, y);
   ret = filter.fixup_range(ofs, end);
   if (ret < 0) {
     return ret;
@@ -1514,7 +1544,7 @@ static int cloud_tier_multipart_transfer(RGWLCCloudTierCtx& tier_ctx) {
   uint64_t cur_ofs{0};
   std::map<int, rgw_lc_multipart_part_info> parts;
 
-  obj_size = transfer_size(tier_ctx.obj);
+  obj_size = transfer_size(tier_ctx.dpp, tier_ctx.obj, tier_ctx.decrypt);
 
   target_bucket.name = tier_ctx.target_bucket_name;
 
@@ -1874,7 +1904,7 @@ static int do_cloud_tier_transfer_object(RGWLCCloudTierCtx& tier_ctx, std::set<s
   }
   tier_ctx.superseded = false;
 
-  uint64_t size = transfer_size(tier_ctx.obj);
+  uint64_t size = transfer_size(tier_ctx.dpp, tier_ctx.obj, tier_ctx.decrypt);
   uint64_t multipart_sync_threshold = tier_ctx.multipart_sync_threshold;
 
   if (multipart_sync_threshold < MULTIPART_MIN_POSSIBLE_PART_SIZE) {
