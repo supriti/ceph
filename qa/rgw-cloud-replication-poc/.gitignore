@@ -1,0 +1,6 @@
+proxy.log
+.vault-token
+.throttle
+.slow
+.corrupt
+__pycache__/
