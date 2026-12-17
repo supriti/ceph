@@ -196,8 +196,8 @@ void usage()
   cout << "  bucket check unlinked            check for object versions that are not visible in a bucket listing \n";
   cout << "  bucket check orphan              check versioned buckets for list entries without corresponding instance entries\n";
   cout << "  bucket chown                     link bucket to specified user and update its object ACLs\n";
-  cout << "  bucket cloud-replication status  show the rule and the state of a bucket's replication to a cloud-s3-replication tier\n";
-  cout << "  bucket cloud-replication resync  send every object of the bucket to its cloud-s3-replication tier again\n";
+  cout << "  bucket cloud-s3-replication status  show the rule and the state of a bucket's replication to a cloud-s3-replication tier\n";
+  cout << "  bucket cloud-s3-replication resync  send every object of the bucket to its cloud-s3-replication tier again\n";
   cout << "  bucket reshard                   reshard bucket\n";
   cout << "  bucket set-min-shards            set the minimum number of shards that dynamic resharding will consider for a bucket\n";
   cout << "  bucket rewrite                   rewrite all objects in the specified bucket\n";
@@ -626,8 +626,8 @@ static SimpleCmd::Commands all_cmds = {
   { "bucket unlink", OPT::BUCKET_UNLINK },
 #endif
   { "bucket layout", OPT::BUCKET_LAYOUT },
-  { "bucket cloud-replication status", OPT::BUCKET_CLOUD_REPLICATION_STATUS },
-  { "bucket cloud-replication resync", OPT::BUCKET_CLOUD_REPLICATION_RESYNC },
+  { "bucket cloud-s3-replication status", OPT::BUCKET_CLOUD_REPLICATION_STATUS },
+  { "bucket cloud-s3-replication resync", OPT::BUCKET_CLOUD_REPLICATION_RESYNC },
   { "bucket stats", OPT::BUCKET_STATS },
   { "bucket suspend", OPT::BUCKET_SUSPEND },
   { "bucket unsuspend", OPT::BUCKET_UNSUSPEND },

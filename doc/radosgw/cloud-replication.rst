@@ -50,13 +50,13 @@ Zonegroup feature
 -----------------
 
 A gateway that does not know the tier type ``cloud-s3-replication`` must not serve a
-zonegroup that uses it. The zonegroup feature ``cloud-replication`` guards
+zonegroup that uses it. The zonegroup feature ``cloud-s3-replication`` guards
 this. After all gateways have been upgraded, enable it:
 
 .. prompt:: bash #
 
-   radosgw-admin zone modify --rgw-zone={zone-name} --enable-feature=cloud-replication
-   radosgw-admin zonegroup modify --rgw-zonegroup={zonegroup-name} --enable-feature=cloud-replication
+   radosgw-admin zone modify --rgw-zone={zone-name} --enable-feature=cloud-s3-replication
+   radosgw-admin zonegroup modify --rgw-zonegroup={zonegroup-name} --enable-feature=cloud-s3-replication
    radosgw-admin period update --commit
 
 A ``cloud-s3-replication`` tier cannot be added, and a replication rule cannot be set,
@@ -174,7 +174,7 @@ State and numbers
 
 .. prompt:: bash #
 
-   radosgw-admin bucket cloud-replication status --bucket={bucket}
+   radosgw-admin bucket cloud-s3-replication status --bucket={bucket}
 
 shows the rule and what the last pass over the bucket found: whether the
 bucket is ``active`` or ``paused`` and why, where an unfinished pass stopped,
@@ -221,7 +221,7 @@ service. To make every object of a bucket count as not copied:
 
 .. prompt:: bash #
 
-   radosgw-admin bucket cloud-replication resync --bucket={bucket}
+   radosgw-admin bucket cloud-s3-replication resync --bucket={bucket}
 
 The next pass then checks each object at the remote service and uploads the
 ones that are not there. The same happens by itself when the rule is changed
